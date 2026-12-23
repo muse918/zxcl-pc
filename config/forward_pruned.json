@@ -1,0 +1,90 @@
+{
+  "repo": "muse918/tetris-4lpc-mdp-vstar-policy",
+  "revision": "ea61380b31fa3dc9ffb4c8505c9a09c1b421ef31",
+  "files": {
+    "graph.bin": {
+      "size": 510917451,
+      "sha256": "7dc434e3611684756911480d6d338d37bf8ca5ade263611d651fa8709e0294f4"
+    },
+    "layer0q_pruned.chains.u24.bin": {
+      "size": 2453220,
+      "sha256": "9df578fbdadd67f7b86adf5123bcc8411d538fd3d2a6ff7432dc2c0bd4eae666"
+    },
+    "layer0q_pruned.field_index.bin": {
+      "size": 40,
+      "sha256": "040ade4e92a83fdd5e2da7d4af2beafb06613e5081d8b28c4126e9ed6d7cfe0e"
+    },
+    "layer1q_pruned.chains.u24.bin": {
+      "size": 274621776,
+      "sha256": "adeb30c08f6699f9f444fecdb793dfa5487d1dd55cb5af553112bc2aed4a5ec0"
+    },
+    "layer1q_pruned.field_index.bin": {
+      "size": 2616,
+      "sha256": "74d8c0114e07aed86e68e22a6cbfe375a27c09dc22d2c7a99ba05a7688842ac1"
+    },
+    "layer2q_pruned.chains.u24.bin": {
+      "size": 8107977240,
+      "sha256": "cbf2207b95d40168d7f87625d6512014d021fbc2380b20b20c4d219d0b679cc9"
+    },
+    "layer2q_pruned.field_index.bin": {
+      "size": 163080,
+      "sha256": "ec4f0955309782ee1c7151436fe59046c7bec34a47ef93df9113152f20f150b3"
+    },
+    "layer3q_pruned.chains.u24.bin": {
+      "size": 44015874249,
+      "sha256": "23e40844cbefaf997bc9c2a510c6995febec973c5754e530d59f87b33c6fc8c9"
+    },
+    "layer3q_pruned.field_index.bin": {
+      "size": 4220136,
+      "sha256": "eb8c6e7b9d6c46a6498649739789f87d5f1aa2ad056419cb96516839fd3f7ef7"
+    },
+    "layer4q_pruned.chains.u24.bin": {
+      "size": 52584749916,
+      "sha256": "6c472224d11190cba1157aaf177da5e66548b9c3969ae68d11cc7e99365770c0"
+    },
+    "layer4q_pruned.field_index.bin": {
+      "size": 32000232,
+      "sha256": "09bb6430d231f0b3adc10c9c2d63803c6f11c38fe40043a7ea5b4889eced5729"
+    },
+    "layer5q_pruned.chains.u24.bin": {
+      "size": 65052757908,
+      "sha256": "0b3e1df2067a3d1c9ca95c71e1341f393566841eaded948cdbd06368f20b3b18"
+    },
+    "layer5q_pruned.field_index.bin": {
+      "size": 71403800,
+      "sha256": "0d4d256c5f4eb0171e6aed59f64e67132236b5d3423e882df74fa39161523935"
+    },
+    "layer6q_pruned.chains.u24.bin": {
+      "size": 58986045942,
+      "sha256": "e23f2da3aef4852e009e89222fff638d38a6c0d56c7013c29354cbf95044012a"
+    },
+    "layer6q_pruned.field_index.bin": {
+      "size": 52683304,
+      "sha256": "9dab9e95ab0d2c69609b8a53550913991f4a58e8d1091da343d4823ce7c69d2a"
+    },
+    "layer7q_pruned.chains.u24.bin": {
+      "size": 26759374320,
+      "sha256": "752728185f46f4a71368ba3d156990ce18150faee36b814eb4addd80811381ac"
+    },
+    "layer7q_pruned.field_index.bin": {
+      "size": 10394232,
+      "sha256": "2351314f2dc40d88f2f784445e35533c8fbe321037f91e405cbb9549cd4ff293"
+    },
+    "layer8q_pruned.chains.u24.bin": {
+      "size": 3142868418,
+      "sha256": "70d331e4c65d9b1e0cc1085bd11d5ac519b7cba865f3300c2135a9c28d342558"
+    },
+    "layer8q_pruned.field_index.bin": {
+      "size": 308360,
+      "sha256": "c530291ff16f9f33b8e621d88f29efdaeed7c6810fb8f1c09f5b70d8f6c52ac9"
+    },
+    "layer9q_pruned.chains.u24.bin": {
+      "size": 62879472,
+      "sha256": "868b502570a1de812d370a33145d34bde8cd33b9688ff4cfda52f79868dc7cab"
+    },
+    "layer9q_pruned.field_index.bin": {
+      "size": 1624,
+      "sha256": "028903091915012126815fba1fdc83ea9f61a19602699abf224d64c7fa6e06b5"
+    }
+  }
+}

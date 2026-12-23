@@ -8,6 +8,10 @@ MDP construction and MDP solving are independent, restartable pipelines:
 Read the entire guide before starting. The outputs are very large and some stages take
 hours or days.
 
+For a prebuilt copy of the exact published state index or the optional
+compressed builder, see [FAST_BUILD.md](FAST_BUILD.md). Either path replaces
+the construction stages in sections 3 and 4 below.
+
 ## 1. Hardware and storage
 
 My run used 24 physical CPU cores, 128 GiB of usable RAM and separate NVMe scratch.

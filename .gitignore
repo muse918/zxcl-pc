@@ -28,3 +28,13 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+
+# Pre-reveal values for the optional compact solver
+*.after.f32.bin
+
+# Fast graph-specific checkpoints and resumable index downloads
+.zxcl-build-v1
+back[0-9]/
+.back[0-9].building.*/
+*.hf-part
+*.chains.g1.bin

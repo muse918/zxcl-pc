@@ -6,9 +6,31 @@ DATA=${ZXCL_DATA_DIR:-"$ROOT/data"}
 SCRATCH=${ZXCL_SCRATCH_DIR:-"$ROOT/work"}
 GRAPH=${GRAPH_BIN:-"$DATA/graph.bin"}
 PRUNED=${PRUNED_DIR:-"$DATA/forward_pruned"}
+PACKED=${ZXCL_PACKED:-0}
+if [[ "$PACKED" == 1 ]]; then
+  PRUNED=${PACKED_DIR:-"$DATA/forward_packed_v1"}
+elif [[ "$PACKED" != 0 ]]; then
+  echo "ZXCL_PACKED must be 0 or 1" >&2; exit 2
+fi
 ONE_LOOP=${ONE_LOOP_DIR:-"$DATA/one_loop"}
 SEED_DIR=${SEED_DIR:-"$DATA/seed_l0"}
 RESULTS=${RESULTS_DIR:-"$DATA/results"}
+AFTERSTATE=${ZXCL_AFTERSTATE:-0}
+AFTER_INDEX=${AFTERSTATE_INDEX_DIR:-"$DATA/afterstate_index_v1"}
+export ZXCL_REDUCED_GMRES=${ZXCL_REDUCED_GMRES:-0}
+# This internal Rust switch is set only after checking the index below.
+unset ZXCL_AFTERSTATE_INDEX
+if [[ "$ZXCL_REDUCED_GMRES" != 0 && "$ZXCL_REDUCED_GMRES" != 1 ]]; then
+  echo "ZXCL_REDUCED_GMRES must be 0 or 1" >&2
+  exit 2
+fi
+if [[ "$AFTERSTATE" == 1 ]]; then
+  RESULTS="$RESULTS/afterstate"
+  SCRATCH="$SCRATCH/afterstate"
+elif [[ "$AFTERSTATE" != 0 || "$ZXCL_REDUCED_GMRES" != 0 ]]; then
+  echo "Use ZXCL_AFTERSTATE=1 for afterstate mode or reduced GMRES" >&2
+  exit 2
+fi
 DEFAULT_BIN="$ROOT/target/release/zxcl"
 BIN=${SOLVER_BIN:-"$DEFAULT_BIN"}
 BUNDLED_VSTAR="$ROOT/precomputed/vstar_layer0.f32.bin"
@@ -69,14 +91,14 @@ need_file() {
 }
 
 ensure_solver() {
-  if [[ -x "$BIN" ]]; then
+  if [[ -x "$BIN" && ( "$BIN" != "$DEFAULT_BIN" || ( "$AFTERSTATE" == 0 && "$PACKED" == 0 ) ) ]]; then
     return 0
   fi
   if [[ "$BIN" != "$DEFAULT_BIN" ]]; then
     echo "custom SOLVER_BIN is not executable: $BIN" >&2
     exit 1
   fi
-  cargo build --manifest-path "$ROOT/Cargo.toml" --release -p zxcl
+  cargo build --manifest-path "$ROOT/Cargo.toml" --release --locked --bin zxcl -p zxcl
 }
 
 layer_pair_exists() {
@@ -85,7 +107,39 @@ layer_pair_exists() {
 
 pruned_complete() {
   local k
-  for k in $(seq 0 9); do layer_pair_exists "$PRUNED/layer${k}q_pruned" || return 1; done
+  for k in {0..9}; do
+    local p="$PRUNED/layer${k}q_pruned"
+    if [[ "$PACKED" == 1 ]]; then
+      [[ -s "$p.field_index.bin" && -s "$p.chains.g1.bin" ]] || return 1
+    else
+      layer_pair_exists "$p" || return 1
+    fi
+  done
+}
+
+afterstate_index() {
+  pruned_complete || { echo "forward-pruned MDP is incomplete: $PRUNED" >&2; return 1; }
+  if [[ "$PACKED" == 1 ]]; then
+    export ZXCL_AFTERSTATE_INDEX="$PRUNED"
+    echo "Using embedded group indexes in $PRUNED"
+    return 0
+  fi
+  if [[ ! -e "$AFTER_INDEX" ]]; then
+    local tmp
+    mkdir -p "$(dirname "$AFTER_INDEX")"
+    tmp=$(mktemp -d "${AFTER_INDEX}.building.XXXXXXXX")
+    echo "Building compact index in $tmp"
+    "$BIN" afterstate-index "$PRUNED" "$tmp" | tee "$tmp/sizes.txt"
+    mv -T "$tmp" "$AFTER_INDEX"
+  fi
+  local k
+  for k in {1..9}; do
+    layer_pair_exists "$AFTER_INDEX/layer${k}_after_v1" || {
+      echo "Missing index layer $k in $AFTER_INDEX. Use a fresh AFTERSTATE_INDEX_DIR." >&2
+      return 1
+    }
+  done
+  export ZXCL_AFTERSTATE_INDEX="$AFTER_INDEX"
 }
 
 policies_equal() {
@@ -104,6 +158,10 @@ show_env() {
   cat <<EOF
 ROOT=$ROOT
 ZXCL_DATA_DIR=$DATA
+ZXCL_AFTERSTATE=$AFTERSTATE
+ZXCL_PACKED=$PACKED
+AFTERSTATE_INDEX_DIR=$AFTER_INDEX
+ZXCL_REDUCED_GMRES=$ZXCL_REDUCED_GMRES
 ZXCL_SCRATCH_DIR=$SCRATCH
 GRAPH_BIN=$GRAPH
 PRUNED_DIR=$PRUNED
@@ -161,6 +219,7 @@ one_loop() {
     return 0
   fi
   mkdir -p "$ONE_LOOP" "$SEED_DIR"
+  if [[ "$AFTERSTATE" == 1 ]]; then afterstate_index; fi
   "$BIN" solve-one-loop-mdp-u16 \
     "$GRAPH" "$PRUNED" "$ONE_LOOP" "$ONE_LOOP_SCALE" "$ONE_LOOP_CACHE_GIB" \
     "$ONE_LOOP_START_LAYER" "$ONE_LOOP_BASE_FULL_NEXT_LAYER"
@@ -175,6 +234,7 @@ solve() {
   pruned_complete || { echo "forward-pruned MDP is incomplete: $PRUNED" >&2; exit 1; }
   local seed="$SEED_DIR/layer0.values.f32.bin"
   need_file "$seed"
+  if [[ "$AFTERSTATE" == 1 ]]; then afterstate_index; fi
   mkdir -p "$RESULTS" "$SCRATCH/pi"
 
   local previous_policy="" previous_value="" round policy value emit_dir
@@ -182,14 +242,21 @@ solve() {
     policy="$RESULTS/policy_$round"
     value="$RESULTS/v_pi${round}.f32.bin"
     emit_dir="$SCRATCH/pi/emit_$round"
+    local eval_dir="$SCRATCH/pi/eval_$round"
+    if [[ "$AFTERSTATE" == 1 ]]; then
+      # Only the policy and boundary have to survive between PI rounds.
+      emit_dir="$SCRATCH/pi/emit"
+      eval_dir="$SCRATCH/pi/eval"
+    fi
     mkdir -p "$policy" "$emit_dir"
 
     local improve_from=${previous_value:-$seed}
-    if policy_complete "$policy"; then
+    if policy_complete "$policy" && [[ "$AFTERSTATE" == 0 || -f "$policy/.complete" ]]; then
       echo "policy round $round already exists"
     else
       "$BIN" emit-full-mdp-layers-from-l0 \
         "$GRAPH" "$PRUNED" "$improve_from" "$emit_dir" "$MDP_GAMMA" "$CACHE_GIB" "$policy"
+      if [[ "$AFTERSTATE" == 1 ]]; then touch "$policy/.complete"; fi
     fi
 
     if [[ -n "$previous_policy" ]] && policies_equal "$previous_policy" "$policy"; then
@@ -204,7 +271,7 @@ solve() {
       echo "evaluated value round $round already exists"
     else
       "$BIN" pi-policy-eval-gmres \
-        "$GRAPH" "$PRUNED" "$policy" "$seed" "$value" "$SCRATCH/pi/eval_$round" \
+        "$GRAPH" "$PRUNED" "$policy" "$seed" "$value" "$eval_dir" \
         "$MDP_GAMMA" "$GMRES_MAX_ITERS" "$GMRES_REL_TOL" "$CACHE_GIB"
     fi
 
@@ -226,6 +293,7 @@ finalize() {
   local stable_policy
   stable_policy=$(head -1 "$RESULTS/STABLE_POLICY")
   policy_complete "$stable_policy" || { echo "stable policy is incomplete: $stable_policy" >&2; exit 1; }
+  if [[ "$AFTERSTATE" == 1 ]]; then afterstate_index; fi
   mkdir -p "$RESULTS/vstar_full" "$RESULTS/policy_final"
 
   "$BIN" emit-full-mdp-layers-from-l0 \
@@ -237,7 +305,11 @@ finalize() {
     exit 1
   fi
 
-  echo "V* and the stable policy were materialized for all ten layers"
+  if [[ "$AFTERSTATE" == 1 ]]; then
+    echo "Wrote the full layer-0 V*, compact layers 1-9 and all policies under $RESULTS"
+  else
+    echo "V* and the stable policy were materialized for all ten layers"
+  fi
 }
 
 from_vstar() {
@@ -263,6 +335,7 @@ from_vstar() {
     }
   fi
 
+  if [[ "$AFTERSTATE" == 1 ]]; then afterstate_index; fi
   mkdir -p "$RESULTS/vstar_full" "$RESULTS/policy_final"
   cp "$VSTAR_INPUT" "$RESULTS/vstar_boundary.f32.bin"
   "$BIN" emit-full-mdp-layers-from-l0 \
@@ -276,7 +349,11 @@ from_vstar() {
     echo "failed to materialize the complete greedy policy" >&2
     exit 1
   }
-  echo "bundled layer-0 V* was materialized into all ten layers"
+  if [[ "$AFTERSTATE" == 1 ]]; then
+    echo "Wrote the full layer-0 V*, compact layers 1-9 and all policies under $RESULTS"
+  else
+    echo "bundled layer-0 V* was materialized into all ten layers"
+  fi
 }
 
 all() {
@@ -287,10 +364,12 @@ all() {
 
 case ${1:-env} in
   env) show_env ;;
+  afterstate-stats) AFTERSTATE=1; ensure_solver; "$BIN" afterstate-stats "$PRUNED" ;;
+  afterstate-index) AFTERSTATE=1; ensure_solver; afterstate_index ;;
   one-loop) one_loop ;;
   solve) solve ;;
   finalize) finalize ;;
   from-vstar) from_vstar ;;
   all) all ;;
-  *) echo "usage: $0 {env|one-loop|solve|finalize|from-vstar|all}" >&2; exit 2 ;;
+  *) echo "usage: $0 {env|afterstate-stats|afterstate-index|one-loop|solve|finalize|from-vstar|all}" >&2; exit 2 ;;
 esac
