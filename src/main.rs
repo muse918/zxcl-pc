@@ -1,8 +1,14 @@
 #![allow(dead_code)]
 
+mod afterstate;
+use afterstate::Afterstate;
 mod external_layer;
+mod fast_build;
 mod graph;
+mod groups;
 mod layer_store;
+mod packed;
+mod packed_cmd;
 mod piece;
 mod qexternal;
 mod qgraph;
@@ -5551,6 +5557,7 @@ struct RamQidCacheEntry {
 /// and turns value reads into direct `values[offset + local]` accesses.
 #[derive(Debug)]
 struct RamNextValueLookup<'a> {
+    dense_len: usize,
     layer: &'a layer_store::FieldChainLayer,
     values: &'a [f32],
     const_fastpath: bool,
@@ -5620,6 +5627,7 @@ impl<'a> RamNextValueLookup<'a> {
         Ok(Self {
             layer,
             values,
+            dense_len: CHECK_QSTATE_COUNT,
             const_fastpath,
             const_cache: HashMap::new(),
             cache: HashMap::new(),
@@ -5757,7 +5765,7 @@ impl<'a> RamNextValueLookup<'a> {
             return;
         };
         self.cache_bytes = self.cache_bytes.saturating_sub(entry.block.cache_bytes());
-        let mut d = vec![0.0f32; CHECK_QSTATE_COUNT].into_boxed_slice();
+        let mut d = vec![0.0f32; self.dense_len].into_boxed_slice();
         let off = entry.block.value_offset;
         for (i, &q) in entry.block.qids.iter().enumerate() {
             d[q as usize] = self.values[off + i];
@@ -6237,6 +6245,7 @@ fn append_block_output_and_maybe_flush_stride(
 
 fn compute_full_mdp_chunk_f32(
     layer: usize,
+    compact: Option<&Afterstate>,
     block_range: std::ops::Range<usize>,
     cur: &layer_store::FieldChainLayer,
     prev_cur_values_path: Option<&Path>,
@@ -6278,7 +6287,7 @@ fn compute_full_mdp_chunk_f32(
                 nl,
                 next_values_path.expect("missing next values path"),
                 per_task_cache_cap,
-                qstate_count,
+                compact.map_or(qstate_count, |m| m.groups.len()),
                 sparse_lookup_max_count,
                 collect_cache_stats,
             )?)
@@ -6294,6 +6303,10 @@ fn compute_full_mdp_chunk_f32(
         Some(p) => Some(File::open(p).with_context(|| format!("failed to open {}", p.display()))?),
         None => None,
     };
+    if let (Some(mode), Some(NextValueLookup::Ram(cache))) = (compact, lookup_opt.as_mut()) {
+        cache.dense_len = mode.groups.len();
+    }
+    let mut fold = afterstate::Fold::new(compact, layer, block_range.clone());
     let mut stats = FullMdpLayerStats::default();
     let mut qids_buf = Vec::<u32>::new();
     let mut range_qid_bytes = Vec::<u8>::new();
@@ -6387,6 +6400,7 @@ fn compute_full_mdp_chunk_f32(
                     continue;
                 };
                 let denom = recs.len() as f32;
+                let group = compact.map(|m| m.groups.id(recs[0].child_qid));
 
                 if layer == 4 {
                     // 2LPC terminal split: terminal edge is a table lookup; all other targets use next-layer dense values.
@@ -6396,6 +6410,8 @@ fn compute_full_mdp_chunk_f32(
                         let cand = if field2 == two_line_field {
                             stats.terminal_2_edges += 1;
                             terminal_reset_avg[qid as usize][placed as usize]
+                        } else if let Some(g) = group {
+                            lookup.get(field2, g)?
                         } else {
                             sum_dense_recs_scaled(
                                 lookup,
@@ -6429,14 +6445,18 @@ fn compute_full_mdp_chunk_f32(
                     let lookup = lookup_opt.as_mut().expect("missing next lookup");
                     for (ei, &field2) in edges.iter().enumerate() {
                         // action_count disabled in opt5 fast path
-                        let cand = sum_dense_recs_scaled(
-                            lookup,
-                            field2,
-                            recs,
-                            gamma,
-                            &mut stats,
-                            collect_action_stats,
-                        )? / denom;
+                        let cand = if let Some(g) = group {
+                            lookup.get(field2, g)?
+                        } else {
+                            sum_dense_recs_scaled(
+                                lookup,
+                                field2,
+                                recs,
+                                gamma,
+                                &mut stats,
+                                collect_action_stats,
+                            )? / denom
+                        };
                         if cand > best {
                             best = cand;
                             best_code = encode_policy_u16(placed, ei);
@@ -6468,9 +6488,13 @@ fn compute_full_mdp_chunk_f32(
                 policy_bytes.extend_from_slice(&best_code.to_le_bytes());
             }
         }
+        let value_meta = match fold.as_mut() {
+            Some(f) => f.finish_block(bi, qids, &mut out_bytes, gamma)?,
+            None => meta,
+        };
         append_block_output_and_maybe_flush(
             out_file,
-            meta,
+            value_meta,
             out_bytes.as_slice(),
             &mut chunk_start_off,
             &mut chunk_next_off,
@@ -6516,6 +6540,7 @@ fn compute_full_mdp_chunk_f32(
 // ---------------------------------------------------------------------------
 fn compute_full_mdp_range_group_f32_rolling(
     layer: usize,
+    compact: Option<&Afterstate>,
     block_ranges: &[std::ops::Range<usize>],
     cur: &layer_store::FieldChainLayer,
     out_file: &File,
@@ -6552,7 +6577,7 @@ fn compute_full_mdp_range_group_f32_rolling(
                 nl,
                 next_values_path.expect("missing next values path"),
                 per_task_cache_cap,
-                qstate_count,
+                compact.map_or(qstate_count, |m| m.groups.len()),
                 sparse_lookup_max_count,
                 collect_cache_stats,
             )?)
@@ -6561,6 +6586,9 @@ fn compute_full_mdp_range_group_f32_rolling(
         None
     };
 
+    if let (Some(mode), Some(NextValueLookup::Ram(cache))) = (compact, lookup_opt.as_mut()) {
+        cache.dense_len = mode.groups.len();
+    }
     let mut stats = FullMdpLayerStats::default();
     let mut total_blocks = 0usize;
     let mut qids_buf = Vec::<u32>::new();
@@ -6577,6 +6605,7 @@ fn compute_full_mdp_range_group_f32_rolling(
     // from current-chain read syscalls.
     let group_start = block_ranges.first().map(|r| r.start).unwrap_or(0);
     let group_end = block_ranges.last().map(|r| r.end).unwrap_or(group_start);
+    let mut fold = afterstate::Fold::new(compact, layer, group_start..group_end);
     let group_chain_base = if group_start < group_end {
         cur.read_block_range_chains_bytes_into_with_buf(
             group_start,
@@ -6651,6 +6680,7 @@ fn compute_full_mdp_range_group_f32_rolling(
                         continue;
                     };
                     let denom = recs.len() as f32;
+                    let group = compact.map(|m| m.groups.id(recs[0].child_qid));
 
                     if layer == 4 {
                         let lookup = lookup_opt.as_mut().expect("missing next lookup");
@@ -6658,6 +6688,8 @@ fn compute_full_mdp_range_group_f32_rolling(
                             let cand = if field2 == two_line_field {
                                 stats.terminal_2_edges += 1;
                                 terminal_reset_avg[qid as usize][placed as usize]
+                            } else if let Some(g) = group {
+                                lookup.get(field2, g)?
                             } else {
                                 sum_dense_recs_scaled(
                                     lookup,
@@ -6685,14 +6717,18 @@ fn compute_full_mdp_range_group_f32_rolling(
                     } else {
                         let lookup = lookup_opt.as_mut().expect("missing next lookup");
                         for &field2 in edges {
-                            let cand = sum_dense_recs_scaled(
-                                lookup,
-                                field2,
-                                recs,
-                                gamma,
-                                &mut stats,
-                                collect_action_stats,
-                            )? / denom;
+                            let cand = if let Some(g) = group {
+                                lookup.get(field2, g)?
+                            } else {
+                                sum_dense_recs_scaled(
+                                    lookup,
+                                    field2,
+                                    recs,
+                                    gamma,
+                                    &mut stats,
+                                    collect_action_stats,
+                                )? / denom
+                            };
                             if cand > best {
                                 best = cand;
                             }
@@ -6712,9 +6748,13 @@ fn compute_full_mdp_range_group_f32_rolling(
                 }
                 write_f32_le_buf(&mut out_bytes, best);
             }
+            let value_meta = match fold.as_mut() {
+                Some(f) => f.finish_block(bi, qids, &mut out_bytes, gamma)?,
+                None => meta,
+            };
             append_block_output_and_maybe_flush(
                 out_file,
-                meta,
+                value_meta,
                 out_bytes.as_slice(),
                 &mut chunk_start_off,
                 &mut chunk_next_off,
@@ -7381,6 +7421,8 @@ fn run_solve_full_mdp_l0_f32(args: &[String]) -> Result<()> {
     if target_reuse_stats {
         print_mdp_target_reuse_stats(&l0_layers, &graph, two_line_field)?;
     }
+    let compact = Afterstate::from_env(&q_index, &l0_layers)?;
+    let mode = compact.as_ref();
     let layer0_for_l0 = &l0_layers[0];
     let mut aa_hist = VecDeque::<AndersonEntry>::new();
     let mut prev_resid_l2: Option<f64> = None; // safeguarding: last iterate's ||T(x)-x||_2
@@ -7428,10 +7470,13 @@ fn run_solve_full_mdp_l0_f32(args: &[String]) -> Result<()> {
             let cur = &l0_layers[layer];
             let out_path = if layer == 0 {
                 next_l0_path.clone()
+            } else if mode.is_some() {
+                Afterstate::path(mode, &work_dir, layer)
             } else {
                 mdp_l0_work_value_path(&work_dir, layer)
             };
-            let expected_layer_bytes = cur
+            let value_layer = Afterstate::layer(mode, &l0_layers, layer);
+            let expected_layer_bytes = value_layer
                 .total_states
                 .checked_mul(4)
                 .context("l0-mdp f32 output size overflow")?;
@@ -7441,7 +7486,7 @@ fn run_solve_full_mdp_l0_f32(args: &[String]) -> Result<()> {
             );
             out_file.set_len(expected_layer_bytes)?;
             let next_layer_ref = if layer < 9 {
-                Some(&l0_layers[layer + 1])
+                Some(Afterstate::layer(mode, &l0_layers, layer + 1))
             } else {
                 None
             };
@@ -7504,6 +7549,7 @@ fn run_solve_full_mdp_l0_f32(args: &[String]) -> Result<()> {
                     .map(|group| {
                         compute_full_mdp_range_group_f32_rolling(
                             layer,
+                            mode,
                             group.as_slice(),
                             cur,
                             &out_file,
@@ -7582,8 +7628,8 @@ fn run_solve_full_mdp_l0_f32(args: &[String]) -> Result<()> {
                     // This keeps peak RAM near one full value layer plus qid cache and worker buffers.
                     next_values_ram_holder.take();
                     let load_start = Instant::now();
-                    let loaded =
-                        load_f32_values_vec(&out_path, cur.total_states).with_context(|| {
+                    let loaded = load_f32_values_vec(&out_path, value_layer.total_states)
+                        .with_context(|| {
                             format!(
                                 "failed to load layer {} values into RAM from {}",
                                 layer,
@@ -7975,6 +8021,7 @@ fn run_solve_full_mdp_discount_f32(args: &[String]) -> Result<()> {
                     .map(|r| {
                         compute_full_mdp_chunk_f32(
                             layer,
+                            None,
                             r.clone(),
                             cur,
                             Some(prev_cur_path.as_path()),
@@ -8175,6 +8222,8 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
 
+    let compact = Afterstate::from_env(&q_index, &full_layers)?;
+    let mode = compact.as_ref();
     // Terminal reset uses the provided converged layer0 (not any prev-iteration file).
     let layer0 = &full_layers[0];
     let reset_values = load_layer0_reset_dense(layer0, &l0_values_path, qstate_count)?;
@@ -8219,8 +8268,9 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
     for layer in (0usize..=9).rev() {
         let layer_start = Instant::now();
         let cur = &full_layers[layer];
-        let out_path = mdp_f32_value_path(&out_dir, layer);
-        let expected_layer_bytes = cur
+        let out_path = Afterstate::path(mode, &out_dir, layer);
+        let value_layer = Afterstate::layer(mode, &full_layers, layer);
+        let expected_layer_bytes = value_layer
             .total_states
             .checked_mul(4)
             .context("emit f32 output size overflow")?;
@@ -8245,12 +8295,12 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
         };
         let policy_out_ref: Option<&File> = policy_out_file.as_deref();
         let next_layer_ref = if layer < 9 {
-            Some(&full_layers[layer + 1])
+            Some(Afterstate::layer(mode, &full_layers, layer + 1))
         } else {
             None
         };
         let next_values_path_holder = if layer < 9 {
-            Some(mdp_f32_value_path(&out_dir, layer + 1))
+            Some(Afterstate::path(mode, &out_dir, layer + 1))
         } else {
             None
         };
@@ -8293,6 +8343,7 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
                 .map(|r| {
                     compute_full_mdp_chunk_f32(
                         layer,
+                        mode,
                         r.clone(),
                         cur,
                         None, // no prev iterate: single pass, delta not tracked
@@ -8351,8 +8402,8 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
             next_values_ram_holder = None;
             if expected_layer_bytes <= ram_next_layer_max_bytes {
                 let load_start = Instant::now();
-                let loaded =
-                    load_f32_values_vec(&out_path, cur.total_states).with_context(|| {
+                let loaded = load_f32_values_vec(&out_path, value_layer.total_states)
+                    .with_context(|| {
                         format!(
                             "failed to pin layer {} into RAM from {}",
                             layer,
@@ -8408,6 +8459,7 @@ unsafe impl Sync for SharedF32Out {}
 // Output goes to `ram_out` when Some (RAM-accumulated layer), else to `out_file`.
 fn compute_fixed_policy_chunk_f32(
     layer: usize,
+    compact: Option<&Afterstate>,
     block_range: std::ops::Range<usize>,
     cur: &layer_store::FieldChainLayer,
     policy_file: &File,
@@ -8444,7 +8496,7 @@ fn compute_fixed_policy_chunk_f32(
                 nl,
                 next_values_path.expect("missing next values path"),
                 per_task_cache_cap,
-                qstate_count,
+                compact.map_or(qstate_count, |m| m.groups.len()),
                 sparse_lookup_max_count,
                 collect_cache_stats,
             )?)
@@ -8453,6 +8505,10 @@ fn compute_fixed_policy_chunk_f32(
         None
     };
 
+    if let (Some(mode), Some(NextValueLookup::Ram(cache))) = (compact, lookup_opt.as_mut()) {
+        cache.dense_len = mode.groups.len();
+    }
+    let mut fold = afterstate::Fold::new(compact, layer, block_range.clone());
     let mut stats = FullMdpLayerStats::default();
     let mut qids_buf = Vec::<u32>::new();
     let mut range_qid_bytes = Vec::<u8>::new();
@@ -8483,7 +8539,7 @@ fn compute_fixed_policy_chunk_f32(
         let qids = qids_buf.as_slice();
         policy_bytes.resize(meta.count as usize * 2, 0);
         read_exact_at_file(policy_file, &mut policy_bytes, meta.chain_offset * 2)?;
-        if let Some(ro) = ram_out {
+        if let Some(ro) = ram_out.filter(|_| fold.is_none()) {
             let base = meta.chain_offset as usize;
             anyhow::ensure!(
                 base + meta.count as usize <= ro.len,
@@ -8494,7 +8550,7 @@ fn compute_fixed_policy_chunk_f32(
             );
         }
         out_bytes.clear();
-        if ram_out.is_none() {
+        if ram_out.is_none() || fold.is_some() {
             out_bytes.reserve(meta.count as usize * 4);
         }
         for (i, &qid) in qids.iter().enumerate() {
@@ -8555,8 +8611,13 @@ fn compute_fixed_policy_chunk_f32(
                     );
                 } else {
                     let lookup = lookup_opt.as_mut().expect("missing next lookup");
-                    let denom = recs.len() as f32;
-                    sum_dense_recs_scaled(lookup, field2, recs, gamma, &mut stats, false)? / denom
+                    if let Some(mode) = compact {
+                        lookup.get(field2, mode.groups.id(recs[0].child_qid))?
+                    } else {
+                        let denom = recs.len() as f32;
+                        sum_dense_recs_scaled(lookup, field2, recs, gamma, &mut stats, false)?
+                            / denom
+                    }
                 }
             };
             if v != 0.0 {
@@ -8564,7 +8625,7 @@ fn compute_fixed_policy_chunk_f32(
             }
             stats.max_v = stats.max_v.max(v);
             stats.sum_v += v as f64;
-            if let Some(ro) = ram_out {
+            if let Some(ro) = ram_out.filter(|_| fold.is_none()) {
                 // SAFETY: bounds checked above; this task exclusively owns this block's range.
                 unsafe {
                     *ro.ptr.add(meta.chain_offset as usize + i) = v;
@@ -8573,6 +8634,27 @@ fn compute_fixed_policy_chunk_f32(
                 write_f32_le_buf(&mut out_bytes, v);
             }
         }
+        let meta = if let Some(fold) = fold.as_mut() {
+            let m = fold.finish_block(bi, qids, &mut out_bytes, gamma)?;
+            if let Some(ro) = ram_out {
+                let base = m.chain_offset as usize;
+                anyhow::ensure!(
+                    base + m.count as usize <= ro.len,
+                    "afterstate RAM output overflow"
+                );
+                for (i, raw) in out_bytes.chunks_exact(4).enumerate() {
+                    let value = f32::from_le_bytes(raw.try_into().unwrap());
+                    // SAFETY: the compact index has contiguous, disjoint ranges,
+                    // checked on open. Each block is owned by one Rayon task.
+                    unsafe {
+                        *ro.ptr.add(base + i) = value;
+                    }
+                }
+            }
+            m
+        } else {
+            meta
+        };
         if ram_out.is_none() {
             let of = out_file.expect("file sink");
             append_block_output_and_maybe_flush(
@@ -8609,6 +8691,7 @@ fn compute_fixed_policy_chunk_f32(
 // policy, writing per-layer scratch values (rolling RAM pin like emit) and returning the
 // layer0 vector in file order. Reused by apply-fixed-policy-boundary and the GMRES driver.
 struct FixedPolicySweep<'a> {
+    compact: Option<&'a Afterstate>,
     graph: &'a FieldGraph,
     qfwd: &'a QForwardGraph,
     full_layers: &'a [layer_store::FieldChainLayer],
@@ -8656,7 +8739,6 @@ impl FixedPolicySweep<'_> {
     // linear=false: y = T_pi(x)          (affine: terminal reward +1 included)
     // linear=true : y = gamma * M_pi * x (homogeneous: reward dropped, avoids GMRES cancellation)
     fn apply(&self, x: &[f32], linear: bool) -> Result<Vec<f32>> {
-        let apply_start = Instant::now();
         let layer0 = &self.full_layers[0];
         anyhow::ensure!(
             x.len() as u64 == layer0.total_states,
@@ -8679,7 +8761,12 @@ impl FixedPolicySweep<'_> {
             self.qstate_count,
             !linear,
         );
-        drop(dense);
+        self.apply_terminal(&terminal_reset_avg)
+    }
+
+    fn apply_terminal(&self, terminal_reset_avg: &[[f32; 7]]) -> Result<Vec<f32>> {
+        let apply_start = Instant::now();
+        let layer0 = &self.full_layers[0];
 
         // I/O diet: a layer whose size plus the currently pinned next layer fits the pair
         // budget is accumulated directly in RAM (no scratch write, no pin read-back). With
@@ -8704,8 +8791,9 @@ impl FixedPolicySweep<'_> {
         for layer in (0usize..=9).rev() {
             let layer_start = Instant::now();
             let cur = &self.full_layers[layer];
-            let out_path = mdp_f32_value_path(self.scratch_dir, layer);
-            let expected_layer_bytes = cur
+            let out_path = Afterstate::path(self.compact, self.scratch_dir, layer);
+            let value_layer = Afterstate::layer(self.compact, self.full_layers, layer);
+            let expected_layer_bytes = value_layer
                 .total_states
                 .checked_mul(4)
                 .context("fixed-policy f32 output size overflow")?;
@@ -8734,7 +8822,11 @@ impl FixedPolicySweep<'_> {
                     .with_context(|| format!("failed to mmap {}", out_path.display()))?;
                 (None, None, Some(mm))
             } else if use_ram_out {
-                (None, Some(vec![0.0f32; cur.total_states as usize]), None)
+                (
+                    None,
+                    Some(vec![0.0f32; value_layer.total_states as usize]),
+                    None,
+                )
             } else {
                 let f = File::create(&out_path)
                     .with_context(|| format!("failed to create {}", out_path.display()))?;
@@ -8771,12 +8863,12 @@ impl FixedPolicySweep<'_> {
             );
 
             let next_layer_ref = if layer < 9 {
-                Some(&self.full_layers[layer + 1])
+                Some(Afterstate::layer(self.compact, self.full_layers, layer + 1))
             } else {
                 None
             };
             let next_values_path_holder = if layer < 9 {
-                Some(mdp_f32_value_path(self.scratch_dir, layer + 1))
+                Some(Afterstate::path(self.compact, self.scratch_dir, layer + 1))
             } else {
                 None
             };
@@ -8809,6 +8901,7 @@ impl FixedPolicySweep<'_> {
                     .map(|r| {
                         compute_fixed_policy_chunk_f32(
                             layer,
+                            self.compact,
                             r.clone(),
                             cur,
                             &policy_file,
@@ -8816,7 +8909,7 @@ impl FixedPolicySweep<'_> {
                             ram_out,
                             self.graph,
                             self.qfwd,
-                            &terminal_reset_avg,
+                            terminal_reset_avg,
                             next_layer_ref,
                             next_values_ref,
                             next_values_ram_ref,
@@ -8885,8 +8978,8 @@ impl FixedPolicySweep<'_> {
                 if let Some(buf) = ram_buf.take() {
                     next_values_ram_holder = Some(PinnedLayer::Ram(buf));
                 } else if expected_layer_bytes <= self.ram_next_layer_max_bytes {
-                    let loaded =
-                        load_f32_values_vec(&out_path, cur.total_states).with_context(|| {
+                    let loaded = load_f32_values_vec(&out_path, value_layer.total_states)
+                        .with_context(|| {
                             format!(
                                 "failed to pin layer {} into RAM from {}",
                                 layer,
@@ -9019,7 +9112,9 @@ fn run_apply_fixed_policy_boundary(args: &[String]) -> Result<()> {
     let l0_reset_qids = layer0_reset_block_qids(&full_layers[0])?;
     let x = load_boundary_vector(&x_arg, full_layers[0].total_states)?;
 
+    let compact = Afterstate::from_env(&q_index, &full_layers)?;
     let sweep = FixedPolicySweep {
+        compact: compact.as_ref(),
         graph: &graph,
         qfwd: &qfwd,
         full_layers: &full_layers,
@@ -9191,9 +9286,11 @@ fn run_pi_policy_eval_gmres(args: &[String]) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let l0_reset_qids = layer0_reset_block_qids(&full_layers[0])?;
-    let n = full_layers[0].total_states as usize;
+    let full_n = full_layers[0].total_states as usize;
 
+    let compact = Afterstate::from_env(&q_index, &full_layers)?;
     let sweep = FixedPolicySweep {
+        compact: compact.as_ref(),
         graph: &graph,
         qfwd: &qfwd,
         full_layers: &full_layers,
@@ -9232,6 +9329,30 @@ fn run_pi_policy_eval_gmres(args: &[String]) -> Result<()> {
         l0_reset_qids: &l0_reset_qids,
         verbose_layers: false,
     };
+    // Optional reduced system: terminal U = R(F_pi(U)). F maps a terminal
+    // contribution table to full boundary values, R averages over the next
+    // reveal. Snapshots in this mode have a distinct name and dimension.
+    let reduced = if env::var("ZXCL_REDUCED_GMRES").as_deref() == Ok("1") {
+        let mode = compact
+            .as_ref()
+            .context("reduced GMRES needs an afterstate index")?;
+        anyhow::ensure!(
+            full_n == qstate_count && l0_reset_qids.iter().copied().eq(0..qstate_count as u32),
+            "reduced GMRES requires the complete sorted layer-0 boundary"
+        );
+        Some(&mode.groups)
+    } else {
+        None
+    };
+    let n = reduced.map_or(full_n, |g| g.len());
+    let apply = |x: &[f32], linear: bool| -> Result<Vec<f32>> {
+        if let Some(groups) = reduced {
+            let full = sweep.apply_terminal(&groups.terminal_table(&qfwd, x)?)?;
+            groups.reset(&full, gamma, linear)
+        } else {
+            sweep.apply(x, linear)
+        }
+    };
     let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
     let l2 = |v: &[f64]| -> f64 { v.iter().map(|&x| x * x).sum::<f64>().sqrt() };
 
@@ -9250,16 +9371,20 @@ fn run_pi_policy_eval_gmres(args: &[String]) -> Result<()> {
         "pi-policy-eval-gmres n={} computing c_pi = T_pi(0) (affine sweep 1)",
         n
     );
-    let b32 = sweep.apply(&vec![0.0f32; n], false)?;
+    let b32 = apply(&vec![0.0f32; n], false)?;
     let b: Vec<f64> = b32.iter().map(|&v| v as f64).collect();
     let b_norm = l2(&b).max(1e-300);
 
     let x0f = load_boundary_vector(&x0_arg, full_layers[0].total_states)?;
+    let x0f = match reduced {
+        Some(groups) => groups.reset(&x0f, gamma, false)?,
+        None => x0f,
+    };
     let mut x0: Vec<f64> = x0f.iter().map(|&v| v as f64).collect();
     // r0 = b - A*x0 = b - (x0 - gamma*M*x0) = b + gamma*M*x0 - x0. gamma*M*x0 via the LINEAR
     // sweep (no cancellation against the affine constant).
     eprintln!("pi-policy-eval-gmres computing r0 = b + gamma*M*x0 - x0 (linear sweep 2)");
-    let mx0 = sweep.apply(&x0f, true)?;
+    let mx0 = apply(&x0f, true)?;
     drop(x0f);
     let mut r0: Vec<f64> = (0..n).map(|i| b[i] + mx0[i] as f64 - x0[i]).collect();
     let bellman0 = r0.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
@@ -9286,7 +9411,7 @@ fn run_pi_policy_eval_gmres(args: &[String]) -> Result<()> {
     if aitken_on && beta > 0.0 {
         let r0f: Vec<f32> = r0.iter().map(|&v| v as f32).collect();
         eprintln!("pi-policy-eval-gmres aitken: computing gamma*M*r0 (linear sweep 3)");
-        let mr0 = sweep.apply(&r0f, true)?;
+        let mr0 = apply(&r0f, true)?;
         drop(r0f);
         let rr: f64 = r0.iter().map(|&v| v * v).sum();
         let mrr: f64 = (0..n).map(|i| mr0[i] as f64 * r0[i]).sum();
@@ -9333,7 +9458,7 @@ fn run_pi_policy_eval_gmres(args: &[String]) -> Result<()> {
         for j in 0..max_iters {
             let iter_start = Instant::now();
             // w = A q_j = q_j - gamma*M*q_j, with gamma*M*q_j from the LINEAR sweep directly.
-            let mqj = sweep.apply(&to_f32(&basis[j]), true)?;
+            let mqj = apply(&to_f32(&basis[j]), true)?;
             let mut w: Vec<f64> = (0..n).map(|i| basis[j][i] - mqj[i] as f64).collect();
             let mut hcol = vec![0.0f64; j + 2];
             for i in 0..=j {
@@ -9379,7 +9504,12 @@ fn run_pi_policy_eval_gmres(args: &[String]) -> Result<()> {
             if snap_every > 0 && (j + 1) % snap_every == 0 {
                 let vj = gmres_reconstruct_solution(&x0, &basis, &h_cols, &g, n)?;
                 let vjf = to_f32(&vj);
-                let snap_path = out_v_path.with_extension(format!("iter{}.f32.bin", j + 1));
+                let label = if reduced.is_some() {
+                    "reset.iter"
+                } else {
+                    "iter"
+                };
+                let snap_path = out_v_path.with_extension(format!("{label}{}.f32.bin", j + 1));
                 write_f32_vec_file(&snap_path, &vjf)?;
                 let (mut mn, mut mx, mut sum) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64);
                 for &x in &vjf {
@@ -9411,8 +9541,12 @@ fn run_pi_policy_eval_gmres(args: &[String]) -> Result<()> {
     let m = h_cols.len();
     let v = gmres_reconstruct_solution(&x0, &basis, &h_cols, &g, n)?;
     drop(basis);
-    let vf = to_f32(&v);
-    write_f32_vec_file(&out_v_path, &vf)?;
+    // Recover the original V from U before checking the full Bellman residual.
+    let vf = match reduced {
+        Some(groups) => sweep.apply_terminal(&groups.terminal_table(&qfwd, &to_f32(&v))?)?,
+        None => to_f32(&v),
+    };
+    let n = full_n;
 
     // Ground-truth check: one more AFFINE true sweep at the solution. bellman = |T_pi(v)-v|_inf
     // is the real fixed-point residual (independent of the Krylov residual estimate), and is what
@@ -9422,7 +9556,16 @@ fn run_pi_policy_eval_gmres(args: &[String]) -> Result<()> {
     let mut bellman = 0.0f64;
     let (mut mn, mut mx, mut sum, mut negs) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0u64);
     for i in 0..n {
-        bellman = bellman.max((tv[i] as f64 - v[i]).abs());
+        let candidate = if reduced.is_some() {
+            vf[i] as f64
+        } else {
+            v[i]
+        };
+        anyhow::ensure!(
+            candidate.is_finite() && tv[i].is_finite(),
+            "nonfinite GMRES value"
+        );
+        bellman = bellman.max((tv[i] as f64 - candidate).abs());
         mn = mn.min(vf[i]);
         mx = mx.max(vf[i]);
         sum += vf[i] as f64;
@@ -9440,8 +9583,9 @@ fn run_pi_policy_eval_gmres(args: &[String]) -> Result<()> {
     eprintln!("pi-policy-eval-gmres done v={} status={} krylov_iters={} |T(v)-v|_inf={:.6e} accept_tol={:.1e} v_min={:.8} v_max={:.8} v_avg={:.8} negatives={} (T(v) also written to {})",
         out_v_path.display(), status, m, bellman, accept_tol, mn, mx, sum / n.max(1) as f64, negs, applied_path.display());
     if bellman > accept_tol {
-        anyhow::bail!("pi-policy-eval-gmres NOT ACCEPTED: final |T(v)-v|_inf={:.6e} > accept_tol={:.1e} (status={}). v was written but the linear solve did not reach fixed-point accuracy; raise max_iters, check the policy, or raise PI_ACCEPT_BELLMAN_INF.", bellman, accept_tol, status);
+        anyhow::bail!("pi-policy-eval-gmres NOT ACCEPTED: final |T(v)-v|_inf={:.6e} > accept_tol={:.1e} (status={}). the linear solve did not reach fixed-point accuracy; raise max_iters, check the policy, or raise PI_ACCEPT_BELLMAN_INF.", bellman, accept_tol, status);
     }
+    write_f32_vec_file(&out_v_path, &vf)?;
     Ok(())
 }
 
@@ -10016,6 +10160,7 @@ fn run_survival_krylov(args: &[String]) -> Result<()> {
     let n = full_layers[0].total_states as usize;
 
     let sweep = FixedPolicySweep {
+        compact: None,
         graph: &graph,
         qfwd: &qfwd,
         full_layers: &full_layers,
@@ -14385,6 +14530,11 @@ fn run_avg_one_loop_field_first4(args: &[String]) -> Result<()> {
 }
 
 fn print_usage(program: &str) {
+    eprintln!("  {program} pack-pruned|unpack-pruned <source> <output> [layer]");
+    eprintln!("  {program} check-packed <dir> [layer]");
+    eprintln!("  {program} build-fast <graph.bin> <backward_dir> <pruned_dir> <stage>");
+    eprintln!("  {program} afterstate-stats <pruned_layer_dir>");
+    eprintln!("  {program} afterstate-index <pruned_layer_dir> <output_dir>");
     eprintln!("usage:");
     eprintln!("  {program} <graph.bin> <rgraph.bin> [out_dir]");
     eprintln!("  {program} build-prefix <graph.bin> <rgraph.bin> <out_dir>");
@@ -14432,6 +14582,9 @@ fn main() -> Result<()> {
     }
 
     match args[1].as_str() {
+        "afterstate-index" | "afterstate-stats" => afterstate::run(&args),
+        "pack-pruned" | "unpack-pruned" | "check-packed" => packed_cmd::convert(&args),
+        "build-fast" => fast_build::run(&args),
         "build-rgraph" => run_build_rgraph(&args),
         "build-prefix-q" => run_build_prefix_q(&args),
         "build-prefix" => {

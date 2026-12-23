@@ -4,6 +4,12 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+#[path = "../groups.rs"]
+mod groups;
+#[allow(dead_code)]
+#[path = "../packed.rs"]
+mod packed;
+const CHECK_QSTATE_COUNT: usize = 817_740;
 #[path = "../graph.rs"]
 mod graph;
 #[path = "../layer_store.rs"]

@@ -1,5 +1,9 @@
 # Data and generated artifacts
 
+See [Packed state construction](PACKED.md) for the optional g1 format.
+It preserves qid order, embeds the afterstate index and supports conversion
+to the original u24 files. The u24 workflow described below stays available.
+
 No external-memory MDP layers are stored in Git. By default scripts use `data/` for
 persistent output and `work/` for disposable scratch. Override these locations with
 `ZXCL_DATA_DIR` and `ZXCL_SCRATCH_DIR`.

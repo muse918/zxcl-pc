@@ -30,6 +30,7 @@ pub struct FieldChainLayer {
     // chains.u24.bin resident while the frontier accumulators are live.
     pub chains_bytes: Vec<u8>,
     chains_file: Option<File>,
+    pub(crate) packed: Option<crate::packed::Packed>,
 }
 
 #[inline]
@@ -125,6 +126,9 @@ impl FieldChainLayer {
                 }
             }
             prev_field = Some(field_id);
+            if chain_offset != sum {
+                bail!("non-contiguous state offsets");
+            }
             sum += count as u64;
 
             metas.push(FieldChainBlockMeta {
@@ -138,6 +142,22 @@ impl FieldChainLayer {
             bail!("field-chain total_states mismatch: header={total_states}, sum={sum}");
         }
 
+        let packed_path = prefix.with_extension(crate::packed::EXT);
+        if packed_path.exists() {
+            if chains_path.exists() {
+                bail!("ambiguous index, both g1 and u24 present");
+            }
+            let packed = crate::packed::Packed::open(&File::open(&packed_path)?, &metas)?;
+            return Ok(Self {
+                metas,
+                total_states,
+                index_path,
+                chains_path: packed_path,
+                chains_bytes: Vec::new(),
+                chains_file: None,
+                packed: Some(packed),
+            });
+        }
         let expected_chain_bytes = total_states
             .checked_mul(3)
             .context("chains.u24 expected byte size overflow")?;
@@ -169,7 +189,17 @@ impl FieldChainLayer {
             chains_path,
             chains_bytes,
             chains_file,
+            packed: None,
         })
+    }
+
+    pub fn group_view(mut self) -> Result<Self> {
+        self.total_states = self
+            .packed
+            .as_mut()
+            .context("expected packed layer")?
+            .groups(&mut self.metas);
+        Ok(self)
     }
 
     #[cfg(unix)]
@@ -197,6 +227,11 @@ impl FieldChainLayer {
         let meta = &self.metas[block_idx];
         out.clear();
         out.reserve(meta.count as usize);
+        if let Some(p) = &self.packed {
+            p.read(block_idx, meta, |id| out.push(id))
+                .expect("invalid packed field");
+            return;
+        }
         if !self.chains_bytes.is_empty() || meta.count == 0 {
             for i in 0..meta.count as u64 {
                 out.push(read_u24_le_at(&self.chains_bytes, meta.chain_offset + i));
@@ -248,6 +283,18 @@ impl FieldChainLayer {
         let end_elem = last.chain_offset + last.count as u64;
         let byte_off = start_elem * 3;
         let byte_len = (end_elem - start_elem) as usize * 3;
+        if let Some(p) = &self.packed {
+            tmp_bytes.clear();
+            tmp_bytes.reserve(byte_len);
+            for i in start..end {
+                p.read(i, &self.metas[i], |q| {
+                    tmp_bytes.extend_from_slice(&q.to_le_bytes()[..3])
+                })
+                .expect("invalid packed range");
+            }
+            assert_eq!(tmp_bytes.len(), byte_len);
+            return start_elem;
+        }
         tmp_bytes.resize(byte_len, 0);
 
         if !self.chains_bytes.is_empty() || byte_len == 0 {
@@ -380,6 +427,27 @@ impl FieldChainWriter {
         }
     }
 
+    /// Append one complete, sorted bitmap expansion. Only the fast builder uses
+    /// this block API. The producer walks set bits in strictly increasing order.
+    pub(crate) fn push_sorted_u24_block(&mut self, field_id: FieldId, bytes: &[u8]) -> Result<()> {
+        self.close_open_field();
+        if bytes.is_empty()
+            || bytes.len() % 3 != 0
+            || self.metas.last().is_some_and(|m| m.field_id >= field_id)
+        {
+            bail!("invalid or out-of-order block for field {field_id}");
+        }
+        let count = u32::try_from(bytes.len() / 3)?;
+        self.chains_writer.write_all(bytes)?;
+        self.metas.push(FieldChainBlockMeta {
+            field_id,
+            count,
+            chain_offset: self.total_states,
+        });
+        self.total_states += u64::from(count);
+        Ok(())
+    }
+
     pub fn push_pair_key(&mut self, pair_key: u64) -> Result<()> {
         let field = (pair_key >> 32) as u32;
         let chain = pair_key as u32;
@@ -416,22 +484,7 @@ impl FieldChainWriter {
         self.close_open_field();
         self.chains_writer.flush()?;
 
-        let mut w = BufWriter::new(
-            File::create(&self.index_path)
-                .with_context(|| format!("failed to create {}", self.index_path.display()))?,
-        );
-
-        w.write_all(MAGIC)?;
-        w.write_all(&1u32.to_le_bytes())?;
-        w.write_all(&(self.metas.len() as u32).to_le_bytes())?;
-        w.write_all(&self.total_states.to_le_bytes())?;
-
-        for meta in &self.metas {
-            w.write_all(&meta.field_id.to_le_bytes())?;
-            w.write_all(&meta.count.to_le_bytes())?;
-            w.write_all(&meta.chain_offset.to_le_bytes())?;
-        }
-        w.flush()?;
+        write_field_index(&self.index_path, &self.metas, self.total_states)?;
         Ok(self.total_states)
     }
 }
@@ -474,4 +527,28 @@ pub fn save_field_chain_from_solver_keys(
     }
 
     writer.finish()
+}
+
+pub(crate) fn write_field_index(
+    index_path: &Path,
+    metas: &[FieldChainBlockMeta],
+    total_states: u64,
+) -> Result<()> {
+    let mut w = BufWriter::new(
+        File::create(&index_path)
+            .with_context(|| format!("failed to create {}", index_path.display()))?,
+    );
+
+    w.write_all(MAGIC)?;
+    w.write_all(&1u32.to_le_bytes())?;
+    w.write_all(&(metas.len() as u32).to_le_bytes())?;
+    w.write_all(&total_states.to_le_bytes())?;
+
+    for meta in metas {
+        w.write_all(&meta.field_id.to_le_bytes())?;
+        w.write_all(&meta.count.to_le_bytes())?;
+        w.write_all(&meta.chain_offset.to_le_bytes())?;
+    }
+    w.flush()?;
+    Ok(())
 }

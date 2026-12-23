@@ -26,6 +26,38 @@ but it relies much more heavily on disk spill and will be slower.
 See [docs/BUILD_MDP.md](docs/BUILD_MDP.md) for storage estimates and the available
 environment variables.
 
+## Build with a compressed index
+
+To start with only graph.bin, run the following after choosing your data
+and scratch paths and loading a hardware profile.
+
+```bash
+./scripts/download_graph.sh
+./scripts/build_fast.sh lean
+./scripts/build_fast.sh check-packed
+```
+
+The lean builder writes directly to `forward_packed_v1/` and discards its
+own temporary backward files layer by layer. Use `packed` instead of
+`lean` to retain reusable backward tables. Set `ZXCL_PACKED=1` when running
+`scripts/solve_mdp.sh`. The afterstate solver can reuse the embedded group
+index. Existing u24 layers can be converted with `./scripts/build_fast.sh pack`.
+See [Packed state construction](docs/PACKED.md) for commands, memory
+budgets and verified scope.
+
+## Faster ways to get the MDP
+
+For the published graph, `./scripts/build_fast.sh reuse` retrieves and verifies
+the 20 state-index files (259.16 GB) and the graph (0.51 GB if missing).
+This skips both construction passes. It downloads no V or policy tables.
+Run `./scripts/build_fast.sh plan` to preview paths and sizes.
+
+For a fresh computation from graph.bin, `./scripts/build_fast.sh all` uses
+compressed backward reachability and a grouped forward pass. The solver reads
+the usual field indexes and sorted u24 files. See [Fast construction and
+reuse](docs/FAST_BUILD.md) for an existing dataset checkout, benchmarks,
+memory controls, validation and the limits of testing.
+
 ## Quick start
 
 From this component directory:
@@ -68,6 +100,23 @@ Then solve it:
 Both scripts also accept `all`. Completed stages are kept so a long run can be
 restarted. Use `./scripts/build_mdp.sh env` and `./scripts/solve_mdp.sh env` to see the
 current paths and tuning values.
+
+## Compact afterstate solver
+
+After building `forward_pruned/`, you can store one discounted expectation per
+pre-reveal group in layers 1–9. The full layer-0 boundary and the u16 policies
+keep their original layout. To measure the exact size on your index and then
+materialize the bundled solution, run
+
+```bash
+./scripts/solve_mdp.sh afterstate-stats
+ZXCL_AFTERSTATE=1 ./scripts/solve_mdp.sh from-vstar
+```
+
+The first command is optional and reads every pruned chain. The second creates a
+separate index and writes under `results/afterstate/` by default. See
+[Afterstate solver](docs/AFTERSTATE.md) for storage accounting, the optional
+reduced GMRES system, data formats and validation.
 
 ## Using the included layer-0 V*
 
