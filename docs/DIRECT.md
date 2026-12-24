@@ -61,12 +61,17 @@ GRAPH_BIN=graph_nokick.bin DIRECT_DIR=data/direct_nokick ./scripts/solve_mdp.sh 
 
 Tested on the 4-CPU VM described below:
 
-| Graph | Fields | Result |
-|---|---:|---|
-| graph_nokick.bin | 8,407,415 | solved in 11 sweeps and 33 min, mean V 72.397995, error bound 6.2e-8, 5.5 GB of RAM |
-| graph_srsx.bin | 20,114,545 | one f32 sweep of 11 min with ZXCL_DIRECT_CACHE=0 and 6.6 GB of RAM, not solved to the end |
-| graph_no180.bin | 14,213,016 | only the file format and the layers were checked |
-| graph_srsplus.bin | 15,243,001 | only the file format and the layers were checked |
+| Graph | Fields | Sweeps | Time | RAM | Mean V | Bound on the distance to V* |
+|---|---:|---:|---:|---:|---:|---:|
+| graph_nokick.bin | 8,407,415 | 11 | 33 min | 5.5 GB | 72.397995 | 6.2e-8 |
+| graph_no180.bin | 14,213,016 | 8 | 41 min | 9.3 GB | 3978.848785 | 1.5e-5 |
+| graph_srsplus.bin | 15,243,001 | 8 | 49 min | 11.4 GB | 4302.805058 | 2.0e-6 |
+| graph_srsx.bin | 20,114,545 | 11 | about 2.5 h | 10.5 GB | 13612.091570 | 8.9e-7 |
+
+The last three started from the solution of the public graph. SRS-X ran with
+ZXCL_DIRECT_CACHE=0 and next to other jobs. Every state is worth at least as much without
+180-degree turns as without kicks, and at least as much in the public graph as without
+180-degree turns.
 
 Only `solve-direct`, `sweep-direct` and `survival-direct` support these graphs. The index builders and
 the export of all layers are compiled for the 15,185,706 fields of graph.bin and
