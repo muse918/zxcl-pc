@@ -33,6 +33,21 @@ indexed kernels.
 The index has to list every start state in layer 0, which the public graph
 satisfies.
 
+## Survival
+
+```bash
+zxcl survival-direct GRAPH LAYER0_VALUES OUT_DIR LOOPS
+```
+
+writes `survive1.f64.bin`, `survive2.f64.bin` and so on: for every start state the
+probability to complete the next 1, 2, ... perfect clears with the best play. The values
+have to be a solution without discount. One loop takes one f64 sweep.
+
+If S(n) is the survival of n loops, S(n + 1) is its mean at the end of the first loop, which
+is (T(V + e S(n)) - T(V)) / e for a small e. The expected number of clears is the sum of
+all S(n), so they add up to V. On a closed part of the public graph the sum differs from V by
+at most 8e-7.
+
 ## Other rule sets
 
 The solver takes the number of fields from the file, so it also reads the graphs
@@ -53,7 +68,7 @@ Tested on the 4-CPU VM described below:
 | graph_no180.bin | 14,213,016 | only the file format and the layers were checked |
 | graph_srsplus.bin | 15,243,001 | only the file format and the layers were checked |
 
-Only `solve-direct` and `sweep-direct` support these graphs. The index builders and
+Only `solve-direct`, `sweep-direct` and `survival-direct` support these graphs. The index builders and
 the export of all layers are compiled for the 15,185,706 fields of graph.bin and
 for targets of three bytes.
 

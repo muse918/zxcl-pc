@@ -13,6 +13,8 @@ use std::path::Path;
 use std::time::Instant;
 
 const STATES: usize = 817_740;
+/// Weight of the survival next to the value in `survival-direct`.
+const SHARE: f64 = 1.0 / 1024.0;
 
 /// Layer-0 values as f32 or f64, by file size.
 fn read(path: &Path) -> Result<Vec<f64>> {
@@ -154,6 +156,44 @@ pub fn run(args: &[String]) -> Result<()> {
                 s.values.iter().sum::<f64>() / STATES as f64,
                 clock.elapsed().as_secs_f64()
             );
+            Ok(())
+        }
+        "survival-direct" => {
+            ensure!(
+                args.len() == 6,
+                "usage: zxcl survival-direct GRAPH LAYER0_VALUES OUT_DIR LOOPS"
+            );
+            let values = read(Path::new(&args[3]))?;
+            let loops: usize = args[5].parse().context("invalid number of loops")?;
+            let out = Path::new(&args[4]);
+            std::fs::create_dir_all(out)?;
+            let plan = load(&args[2])?;
+            let cache = sweep::Cache::new(keep()?);
+            // T(V + e S) - T(V) is e times the expected S at the end of the loop,
+            // because a small e does not change which moves are the best.
+            let mut alive = vec![1f64; STATES];
+            for n in 1..=loops {
+                let (clock, mut time) = (Instant::now(), sweep::Timing::default());
+                let input: Vec<f64> = values
+                    .iter()
+                    .zip(&alive)
+                    .map(|(v, s)| v + SHARE * s)
+                    .collect();
+                let mut sum = vec![0f64; STATES];
+                for bag in 1..8 {
+                    let part = plan.sweep(&input, 1.0, bag, &cache, &mut time);
+                    sum.iter_mut().zip(part).for_each(|(o, x)| *o += x);
+                }
+                for ((s, new), v) in alive.iter_mut().zip(&sum).zip(&values) {
+                    *s = ((new - v) / SHARE).clamp(0.0, 1.0);
+                }
+                write(&out.join(format!("survive{n}.f64.bin")), f64s(&alive))?;
+                eprintln!(
+                    "loops {n} mean survival {:.9} elapsed_s={:.1}",
+                    alive.iter().sum::<f64>() / STATES as f64,
+                    clock.elapsed().as_secs_f64()
+                );
+            }
             Ok(())
         }
         "compare-layer0" => {

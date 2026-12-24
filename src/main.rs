@@ -14726,7 +14726,9 @@ fn main() -> Result<()> {
         "pack-pruned" | "unpack-pruned" | "check-packed" => packed_cmd::convert(&args),
         "build-fast" => fast_build::run(&args),
         "bench-field-sweep" => field_bench::run(&args),
-        "solve-direct" | "sweep-direct" | "compare-layer0" => direct::run(&args),
+        "solve-direct" | "sweep-direct" | "survival-direct" | "compare-layer0" => {
+            direct::run(&args)
+        }
         "build-rgraph" => run_build_rgraph(&args),
         "two-line-field" => {
             let path = args.get(2).context("expected graph.bin")?;
