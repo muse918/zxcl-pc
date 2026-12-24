@@ -15,6 +15,7 @@ fi
 ONE_LOOP=${ONE_LOOP_DIR:-"$DATA/one_loop"}
 SEED_DIR=${SEED_DIR:-"$DATA/seed_l0"}
 RESULTS=${RESULTS_DIR:-"$DATA/results"}
+DIRECT=${DIRECT_DIR:-"$DATA/direct"}
 AFTERSTATE=${ZXCL_AFTERSTATE:-0}
 AFTER_INDEX=${AFTERSTATE_INDEX_DIR:-"$DATA/afterstate_index_v1"}
 export ZXCL_REDUCED_GMRES=${ZXCL_REDUCED_GMRES:-0}
@@ -176,6 +177,7 @@ PRUNED_DIR=$PRUNED
 ONE_LOOP_DIR=$ONE_LOOP
 SEED_DIR=$SEED_DIR
 RESULTS_DIR=$RESULTS
+DIRECT_DIR=$DIRECT
 SOLVER_BIN=$BIN
 VSTAR_LAYER0=$VSTAR_INPUT
 RAYON_NUM_THREADS=$RAYON_NUM_THREADS
@@ -350,6 +352,15 @@ from_vstar() {
     "$GRAPH" "$PRUNED" "$VSTAR_INPUT" "$RESULTS/vstar_full" \
     "$MDP_GAMMA" "$CACHE_GIB" "$RESULTS/policy_final"
 
+  # T(V*) differs from V* only by rounding if values, graph and index belong
+  # together. An index that lacks states shows up here.
+  local change
+  change=$("$BIN" compare-layer0 "$RESULTS/vstar_full/layer0.values.f32.bin" "$VSTAR_INPUT")
+  echo "max |T(V)-V| on layer 0: $change"
+  if awk "BEGIN { exit !($change > 0.05) }"; then
+    echo "WARNING: V is no fixed point on this index. Do $VSTAR_INPUT, $GRAPH, $PRUNED and MDP_GAMMA=$MDP_GAMMA belong together?" >&2
+  fi
+
   # The sweep's layer 0 is T(V*). Keep the canonical supplied boundary vector as
   # layer 0, while layers 1..9 and the greedy policy come from the sweep.
   cp "$VSTAR_INPUT" "$RESULTS/vstar_full/layer0.values.f32.bin"
@@ -364,6 +375,32 @@ from_vstar() {
   fi
 }
 
+# Layer-0 V* from graph.bin alone. No index and no scratch space are needed.
+direct() {
+  ensure_solver
+  need_file "$GRAPH"
+  mkdir -p "$DIRECT"
+  local input start=${DIRECT_START:-1000}
+  input="gamma=$MDP_GAMMA graph=$(sha256sum < "$GRAPH" | cut -d' ' -f1)"
+  if [[ -e "$DIRECT/input.txt" && "$(< "$DIRECT/input.txt")" != "$input" ]]; then
+    echo "$DIRECT belongs to $(< "$DIRECT/input.txt"). Set a fresh DIRECT_DIR for $input" >&2
+    exit 1
+  fi
+  if [[ -s "$DIRECT/layer0.values.f32.bin" ]]; then
+    [[ -e "$DIRECT/input.txt" ]] || { echo "unknown origin of the values in $DIRECT" >&2; exit 1; }
+    echo "direct solution already exists in $DIRECT"
+  else
+    printf '%s\n' "$input" > "$DIRECT/input.txt"
+    # An interrupted run continues from its last sweep.
+    if [[ -s "$DIRECT/last_sweep.f64.bin" ]]; then
+      start="$DIRECT/last_sweep.f64.bin"
+      echo "continuing from $start"
+    fi
+    "$BIN" solve-direct "$GRAPH" "$DIRECT" "$MDP_GAMMA" "$start"
+  fi
+  echo "write all layers with MDP_GAMMA=$MDP_GAMMA VSTAR_LAYER0=$DIRECT/layer0.values.f32.bin $0 from-vstar"
+}
+
 all() {
   one_loop
   solve
@@ -374,10 +411,11 @@ case ${1:-env} in
   env) show_env ;;
   afterstate-stats) AFTERSTATE=1; ensure_solver; "$BIN" afterstate-stats "$PRUNED" ;;
   afterstate-index) AFTERSTATE=1; ensure_solver; afterstate_index ;;
+  direct) direct ;;
   one-loop) one_loop ;;
   solve) solve ;;
   finalize) finalize ;;
   from-vstar) from_vstar ;;
   all) all ;;
-  *) echo "usage: $0 {env|afterstate-stats|afterstate-index|one-loop|solve|finalize|from-vstar|all}" >&2; exit 2 ;;
+  *) echo "usage: $0 {env|direct|afterstate-stats|afterstate-index|one-loop|solve|finalize|from-vstar|all}" >&2; exit 2 ;;
 esac

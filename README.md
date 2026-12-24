@@ -17,6 +17,20 @@ viewer, or gameplay frontend.
 | `precomputed/` | The layer-0 `V*` file from my run |
 | `docs/` | Build notes and file formats |
 
+## Just V*
+
+The layer-0 `V*` can be computed from `graph.bin` alone, without building the MDP:
+
+```bash
+./scripts/download_graph.sh
+./scripts/solve_mdp.sh direct
+```
+
+This needs about 11 GB of RAM and no scratch space. It took 65 minutes on a busy cloud
+VM with 4 virtual CPUs. Graphs for other kick tables work too. See
+[Direct solver](docs/DIRECT.md). The rest of this page
+is about the full index, and about values and policies for all layers.
+
 ## Before running it
 
 The full job is large. My run used 128 GiB RAM, fast NVMe scratch space, several
