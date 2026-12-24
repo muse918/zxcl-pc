@@ -1,7 +1,7 @@
-//! `bench-field-sweep`: time the field kernels against the per-state reference
-//! kernels on one layer, with byte-for-byte comparison of values and policies.
+//! `bench-field-sweep`: time the field, row and late kernels against the per-state
+//! reference kernels on one layer, with byte-for-byte comparison of values and policies.
 use crate::afterstate::{Afterstate, Fold};
-use crate::field_sweep::LayerSweep;
+use crate::field_sweep::{Late, LayerSweep};
 use crate::layer_store::FieldChainLayer;
 use crate::*;
 use anyhow::ensure;
@@ -30,8 +30,9 @@ pub fn run(args: &[String]) -> Result<()> {
     let full = (0..=9)
         .map(|l| FieldChainLayer::open_index_only(q_pruned_prefix(dir, l)))
         .collect::<Result<Vec<_>>>()?;
-    let mode = Afterstate::from_env(&index, &qfwd, &full)?.context("set ZXCL_AFTERSTATE_INDEX")?;
-    let mode = Some(&mode);
+    let compact =
+        Afterstate::from_env(&index, &qfwd, &full)?.context("set ZXCL_AFTERSTATE_INDEX")?;
+    let mode = Some(&compact);
     ensure!(
         mode.is_some_and(|m| m.actions.is_some()),
         "unset ZXCL_FIELD_SWEEP for the comparison"
@@ -73,16 +74,31 @@ pub fn run(args: &[String]) -> Result<()> {
         .concat();
     drop(raw_next);
 
+    // The late kernel derives these values from the boundary on its own. Published files
+    // may differ in the last bits, so give all kernels the derived ones.
+    let late = Late::new(&compact, &full, &graph, &index, &terminal, 1.0)?;
+    let late = late.filter(|late| late.ready(k));
+    let next = match &late {
+        Some(late) => {
+            let derived = late.values(next_layer, k + 1, &index)?;
+            let worst = (derived.iter().zip(&next)).fold(0f32, |w, (a, b)| w.max((a - b).abs()));
+            println!("layer={k} next values from structures, largest difference {worst}");
+            derived
+        }
+        None => next,
+    };
+
     let cur = &full[k];
     let ranges = split(cur.metas.len());
     let cache = (4usize << 30) / rayon::current_num_threads();
     let path = |name: &str| work.join(name);
-    let mut times = [[f64::MAX; 2]; 2];
+    let kernels = 3 + usize::from(late.is_some());
+    let mut times = [[f64::MAX; 4]; 2];
     let mut setup = 0.0f64;
     let mut replay_time = f64::MAX;
     for round in 0..rounds {
-        for which in [round % 2, 1 - round % 2] {
-            let tag = ["state", "field"][which];
+        for which in (0..kernels).map(|i| (round + i) % kernels) {
+            let tag = ["state", "field", "row", "late"][which];
             let out = File::create(path(&format!("{tag}.improve")))?;
             let policy = File::create(path(&format!("{tag}.policy")))?;
             let start = Instant::now();
@@ -95,6 +111,8 @@ pub fn run(args: &[String]) -> Result<()> {
                 two_line,
                 Some(Values::Ram(&next)),
                 true,
+                which >= 2,
+                late.as_ref().filter(|_| which == 3),
                 1.0,
             )?;
             setup = setup.max(start.elapsed().as_secs_f64());
@@ -106,7 +124,7 @@ pub fn run(args: &[String]) -> Result<()> {
             };
             let start = Instant::now();
             ranges.par_iter().try_for_each(|r| -> Result<()> {
-                if let (1, Some(sweep)) = (which, &sweep) {
+                if let (1.., Some(sweep)) = (which, &sweep) {
                     sweep.improve(r.clone(), &out, Some(&policy), bits.as_ref(), None)?;
                 } else {
                     compute_full_mdp_chunk_f32(
@@ -166,6 +184,8 @@ pub fn run(args: &[String]) -> Result<()> {
                 two_line,
                 Some(Values::Ram(&next)),
                 true,
+                false,
+                None,
                 1.0,
             )?;
             let start = Instant::now();
@@ -202,11 +222,16 @@ pub fn run(args: &[String]) -> Result<()> {
     let read = |name: &str| fs::read(path(name));
     let values = read("state.improve")?;
     ensure!(!values.is_empty(), "no output");
-    for name in ["field.improve", "state.evaluate", "field.evaluate"] {
+    let names = ["field", "row", "late"].map(|n| format!("{n}.improve"));
+    let improved = names.iter().take(kernels - 1).map(|n| n.as_str());
+    for name in improved.chain(["state.evaluate", "field.evaluate"]) {
         ensure!(values == read(name)?, "values differ in {name}");
     }
     let policy = read("state.policy")?;
-    ensure!(policy == read("field.policy")?, "policies differ");
+    for name in ["field", "row", "late"].iter().take(kernels - 1) {
+        let other = read(&format!("{name}.policy"))?;
+        ensure!(policy == other, "policies differ in {name}");
+    }
     let agree = match args.get(9) {
         Some(p) => {
             let reference = fs::read(p)?;
@@ -223,20 +248,28 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         None => String::new(),
     };
-    for (name, [state, field]) in ["improve", "evaluate"].iter().zip(times) {
+    let ns = |t: f64| 1e9 * t * rayon::current_num_threads() as f64 / cur.total_states as f64;
+    for (name, [state, field, ..]) in ["improve", "evaluate"].iter().zip(times) {
         println!(
             "layer={k} {name}: states={} per_state={state:.4}s field={field:.4}s speedup={:.2}x ns_per_state={:.2}->{:.2} (thread time)",
             cur.total_states,
             state / field,
-            1e9 * state * rayon::current_num_threads() as f64 / cur.total_states as f64,
-            1e9 * field * rayon::current_num_threads() as f64 / cur.total_states as f64,
+            ns(state),
+            ns(field),
+        );
+    }
+    for (name, &time) in ["row", "late"].iter().zip(&times[0][2..kernels]) {
+        println!(
+            "layer={k} improve by {name} kernel, no winner bits: {time:.4}s speedup={:.2}x ns_per_state={:.2} (thread time)",
+            times[0][0] / time,
+            ns(time),
         );
     }
     if replay_time < f64::MAX {
         println!(
             "layer={k} winner bits: {replay_time:.4}s speedup={:.2}x ns_per_state={:.2} (thread time) bits_per_state={:.3}",
             times[1][0] / replay_time,
-            1e9 * replay_time * rayon::current_num_threads() as f64 / cur.total_states as f64,
+            ns(replay_time),
             8.0 * fs::metadata(path("field.bits"))?.len() as f64 / cur.total_states as f64
         );
     }

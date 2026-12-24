@@ -103,7 +103,7 @@ impl Afterstate {
             _ => anyhow::bail!("ZXCL_FIELD_SWEEP must be 0 or 1"),
         };
         let actions = field_sweep
-            .then(|| Actions::new(&groups, qfwd, Mapping::init(index)))
+            .then(|| Actions::new(index, &groups, qfwd, Mapping::init(index)))
             .transpose()?;
         eprintln!(
             "afterstate kernel: {}",

@@ -6,7 +6,7 @@ mod external_layer;
 mod fast_build;
 mod field_bench;
 mod field_sweep;
-use field_sweep::{replay_path, LayerSweep, Values};
+use field_sweep::{replay_path, Late, LayerSweep, Values};
 mod graph;
 mod groups;
 mod huge;
@@ -7556,6 +7556,8 @@ fn run_solve_full_mdp_l0_f32(args: &[String]) -> Result<()> {
                 two_line_field,
                 Values::pick(next_values_ram_ref, next_values_ref),
                 Values::ids_fit(next_values_ram_ref, ids_max_bytes),
+                true,
+                None,
                 gamma,
             )?;
             let ranges: Vec<std::ops::Range<usize>> = (0..cur.metas.len())
@@ -8309,6 +8311,23 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
             }
         }
     }
+    // Layers 5 to 8 can be swept without the values of the next layer.
+    let late = match mode {
+        Some(m) if !policy_bits && env::var("ZXCL_LATE").as_deref() != Ok("0") => {
+            let start = Instant::now();
+            let late = Late::new(m, &full_layers, &graph, &q_index, &terminal_groups, gamma)?;
+            let ready: Vec<usize> = (0..=9)
+                .filter(|&k| late.as_ref().is_some_and(|l| l.ready(k)))
+                .collect();
+            eprintln!(
+                "emit-full-mdp-layers-from-l0 layers from structures={ready:?} elapsed={:.3}s",
+                start.elapsed().as_secs_f64()
+            );
+            late
+        }
+        _ => None,
+    };
+    let from_structures = |k: usize| late.as_ref().is_some_and(|l| l.ready(k));
     let mut next_values_ram_holder: Option<Vec<f32>> = None;
     for layer in (0usize..=9).rev() {
         let layer_start = Instant::now();
@@ -8359,7 +8378,9 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
             eprintln!(
                 "emit-full-mdp-layers-from-l0 layer={} next_source={}",
                 layer,
-                if next_values_ram_ref.is_some() {
+                if from_structures(layer) {
+                    "structures"
+                } else if next_values_ram_ref.is_some() {
                     "ram"
                 } else {
                     "file"
@@ -8390,6 +8411,8 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
             two_line_field,
             Values::pick(next_values_ram_ref, next_values_ref),
             Values::ids_fit(next_values_ram_ref, ram_next_layer_max_bytes),
+            !policy_bits,
+            late.as_ref(),
             gamma,
         )?;
         let replay = match (&field_sweep, &policy_out_dir) {
@@ -8474,7 +8497,9 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
 
         if ram_next_layer && layer >= 1 {
             next_values_ram_holder = None;
-            if expected_layer_bytes <= ram_next_layer_max_bytes {
+            if from_structures(layer - 1) {
+                // The next sweep does not read this layer.
+            } else if expected_layer_bytes <= ram_next_layer_max_bytes {
                 let load_start = Instant::now();
                 let loaded = load_f32_values_vec(&out_path, value_layer.total_states)
                     .with_context(|| {
@@ -8989,6 +9014,8 @@ impl FixedPolicySweep<'_> {
                 self.two_line_field,
                 Values::pick(next_values_ram_ref, next_values_ref),
                 !mmap_spill && Values::ids_fit(next_values_ram_ref, ram_pair_max_bytes),
+                false,
+                None,
                 self.gamma,
             )?;
             let replay = match &field_sweep {

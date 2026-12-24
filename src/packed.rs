@@ -283,6 +283,143 @@ impl Writer {
     }
 }
 
+/// Append the group IDs of a gap list.
+fn read_gaps(codes: &[u8], ids: &mut Vec<u32>) -> Result<()> {
+    const MORE: u64 = 0x8080_8080_8080_8080;
+    let (mut next, mut i) = (0u32, 0);
+    while let Some(word) = codes.get(i..i + 8) {
+        let word = u64::from_le_bytes(word.try_into().unwrap());
+        // Gaps below 128 take one byte. Decode eight and keep those before the
+        // first longer one.
+        let mut eight = [0; 8];
+        for (j, x) in eight.iter_mut().enumerate() {
+            next += (word >> (8 * j)) as u32 & 127;
+            *x = next;
+            next += 1;
+        }
+        if word & MORE == 0 {
+            ids.extend_from_slice(&eight);
+            i += 8;
+            continue;
+        }
+        let short = (word & MORE).trailing_zeros() as usize / 8;
+        ids.extend_from_slice(&eight[..short]);
+        i += short;
+        next = eight[short] - u32::from(codes[i] & 127);
+        read_gap(codes, &mut i, &mut next, ids)?;
+    }
+    while i < codes.len() {
+        read_gap(codes, &mut i, &mut next, ids)?;
+    }
+    Ok(())
+}
+
+fn read_gap(codes: &[u8], i: &mut usize, next: &mut u32, ids: &mut Vec<u32>) -> Result<()> {
+    for shift in [0, 7, 14] {
+        let b = *codes.get(*i).context("truncated group gap")?;
+        *i += 1;
+        *next += u32::from(b & 127) << shift;
+        if b < 128 {
+            ids.push(*next);
+            *next += 1;
+            return Ok(());
+        }
+    }
+    anyhow::bail!("invalid group gap")
+}
+
+/// Eight bit fields of equal width, one per byte.
+#[inline(always)]
+fn read_fields(word: u64, full: u8) -> u64 {
+    let width = full.count_ones();
+    (0..8).fold(0, |out, j| {
+        out | (word >> (j * width) & u64::from(full)) << (8 * j)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+mod wide {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    /// SAFETY: needs BMI2.
+    #[target_feature(enable = "bmi2")]
+    pub unsafe fn read_fields(word: u64, full: u8) -> u64 {
+        _pdep_u64(word, u64::from(full) * 0x0101_0101_0101_0101)
+    }
+
+    /// `read_gaps` for 64 bytes at a time.
+    /// SAFETY: needs AVX-512 F, BW and VBMI2, BMI2 and POPCNT.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi2,bmi2,popcnt")]
+    pub unsafe fn read_gaps(codes: &[u8], ids: &mut Vec<u32>) -> Result<()> {
+        // Each ID takes at least one byte, and every store writes 16 IDs.
+        ids.reserve(codes.len() + 64);
+        let low = _mm512_set1_epi8(127);
+        let one = _mm512_set1_epi32(1);
+        let zero = _mm512_setzero_si512();
+        let top = _mm512_set1_epi32(15);
+        let mut last = _mm512_set1_epi32(-1);
+        // One if the first byte of the block does not start a gap.
+        let mut inside = 0;
+        let mut bad = 0;
+        for at in (0..codes.len()).step_by(64) {
+            let left = codes.len() - at;
+            // The bytes of the block, and those one and two positions later.
+            let load = |by: usize| {
+                let live = match left.saturating_sub(by) {
+                    0 => 0,
+                    n => u64::MAX >> (64 - n.min(64)),
+                };
+                _mm512_maskz_loadu_epi8(live, codes.as_ptr().wrapping_add(at + by).cast())
+            };
+            let bytes = [load(0), load(1), load(2)];
+            let more = bytes.map(|b| _mm512_movepi8_mask(b));
+            let starts = !(more[0] << 1 | inside) & (u64::MAX >> (64 - left.min(64)));
+            inside = more[0] >> 63;
+            let two = starts & more[0];
+            let three = two & more[1];
+            bad |= three & more[2];
+            let part = [starts, two, three];
+            let part: [__m512i; 3] = std::array::from_fn(|i| {
+                let b = _mm512_maskz_and_epi32(u16::MAX, bytes[i], low);
+                _mm512_maskz_compress_epi8(starts, _mm512_maskz_mov_epi8(part[i], b))
+            });
+            let count = starts.count_ones() as usize;
+            for from in (0..count).step_by(16) {
+                let quarter = |v: __m512i| {
+                    _mm512_cvtepu8_epi32(match from / 16 {
+                        0 => _mm512_castsi512_si128(v),
+                        1 => _mm512_extracti32x4_epi32::<1>(v),
+                        2 => _mm512_extracti32x4_epi32::<2>(v),
+                        _ => _mm512_extracti32x4_epi32::<3>(v),
+                    })
+                };
+                let gap = _mm512_or_si512(
+                    quarter(part[0]),
+                    _mm512_or_si512(
+                        _mm512_slli_epi32::<7>(quarter(part[1])),
+                        _mm512_slli_epi32::<14>(quarter(part[2])),
+                    ),
+                );
+                // Running sum of gap + 1.
+                let live = u16::MAX >> (16 - (count - from).min(16));
+                let mut sum = _mm512_maskz_add_epi32(live, gap, one);
+                sum = _mm512_add_epi32(sum, _mm512_alignr_epi32::<15>(sum, zero));
+                sum = _mm512_add_epi32(sum, _mm512_alignr_epi32::<14>(sum, zero));
+                sum = _mm512_add_epi32(sum, _mm512_alignr_epi32::<12>(sum, zero));
+                sum = _mm512_add_epi32(sum, _mm512_alignr_epi32::<8>(sum, zero));
+                sum = _mm512_add_epi32(sum, last);
+                last = _mm512_permutexvar_epi32(top, sum);
+                _mm512_storeu_si512(ids.as_mut_ptr().add(ids.len() + from).cast(), sum);
+            }
+            ids.set_len(ids.len() + count);
+        }
+        ensure!(bad == 0, "invalid group gap");
+        ensure!(codes.last().is_none_or(|b| b < &128), "truncated group gap");
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Packed {
     data: memmap2::Mmap,
@@ -485,6 +622,138 @@ impl Packed {
         );
         Ok(())
     }
+    /// Decode and verify record i as a whole: the sorted group IDs, the runs of groups
+    /// with the same bag as (first entry, position of the bag), and one member mask
+    /// per group if some group is partially retained. `first` lists the first group
+    /// of every bag in group order, closed by the group count. `fast` needs BMI2 and
+    /// AVX-512 F, BW and VBMI2. Returns whether there are masks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rows(
+        &self,
+        i: usize,
+        m: &FieldChainBlockMeta,
+        first: &[u32],
+        fast: bool,
+        ids: &mut Vec<u32>,
+        rows: &mut Vec<(u32, u32)>,
+        masks: &mut Vec<u8>,
+    ) -> Result<bool> {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = fast;
+        ensure!(!self.view, "rows need the original layer");
+        let (off, len, n, hash) = self.entry(i);
+        let buf = &self.data[off..off + len];
+        ensure!(
+            check(buf) ^ m.field_id ^ m.count.rotate_left(13) ^ n.rotate_left(25) == hash,
+            "invalid g1 block {i}"
+        );
+        let mode = buf[0];
+        ensure!(mode <= 3, "invalid packed mode");
+        let (codes, fields) = if mode & MASKS != 0 {
+            ensure!(buf.len() >= 7, "truncated mask record");
+            let end = buf.len() - 4;
+            let start = u32_at(&buf[end..]) as usize;
+            ensure!(start >= 2 && start < end, "invalid mask offset");
+            (&buf[1..start], &buf[start..end])
+        } else {
+            (&buf[1..], &[][..])
+        };
+        let map = Mapping::get();
+        ids.clear();
+        if mode & BITMAP != 0 {
+            ensure!(
+                codes.len() == map.sets.len().div_ceil(8),
+                "wrong bitmap size"
+            );
+            ids.reserve(n as usize);
+            for (j, b) in codes.chunks(8).enumerate() {
+                let mut word = [0; 8];
+                word[..b.len()].copy_from_slice(b);
+                let mut w = u64::from_le_bytes(word);
+                while w != 0 {
+                    ids.push(64 * j as u32 + w.trailing_zeros());
+                    w &= w - 1;
+                }
+            }
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            if fast {
+                // SAFETY: promised by the caller.
+                unsafe { wide::read_gaps(codes, ids)? }
+            } else {
+                read_gaps(codes, ids)?;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            read_gaps(codes, ids)?;
+        }
+        let count = ids.len();
+        ensure!(
+            count == n as usize && ids.last().is_some_and(|&g| (g as usize) < map.sets.len()),
+            "invalid g1 block {i}"
+        );
+        rows.clear();
+        // Masks are written in full words of eight.
+        masks.clear();
+        masks.resize(if fields.is_empty() { 0 } else { count + 8 }, 0);
+        let (mut states, mut bit, mut bad) = (0, 0, false);
+        let (mut from, mut bag) = (0, 0);
+        while from < count {
+            while first[bag + 1] <= ids[from] {
+                bag += 1;
+            }
+            let end = first[bag + 1];
+            let to = from + ids[from..].iter().take_while(|&&g| g < end).count();
+            rows.push((from as u32, bag as u32));
+            // All groups of a bag have the same number of members.
+            let full = map.full[ids[from] as usize];
+            let width = full.count_ones() as usize;
+            if fields.is_empty() {
+                states += (to - from) * width;
+            } else if width == 1 {
+                // A singleton can only survive in full and is not stored.
+                masks[from..to].fill(1);
+                states += to - from;
+            } else {
+                for at in (from..to).step_by(8) {
+                    // Eight fields take at most 7 + 56 bits.
+                    let word = match fields.get(bit / 8..bit / 8 + 8) {
+                        Some(w) => u64::from_le_bytes(w.try_into().unwrap()),
+                        None => {
+                            let rest = fields.get(bit / 8..).context("truncated mask")?;
+                            let mut word = [0; 8];
+                            word[..rest.len()].copy_from_slice(rest);
+                            u64::from_le_bytes(word)
+                        }
+                    } >> (bit % 8);
+                    #[cfg(target_arch = "x86_64")]
+                    let eight = if fast {
+                        // SAFETY: promised by the caller.
+                        unsafe { wide::read_fields(word, full) }
+                    } else {
+                        read_fields(word, full)
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let eight = read_fields(word, full);
+                    let take = (to - at).min(8);
+                    let used = u64::MAX >> (64 - 8 * take);
+                    states += (eight & used).count_ones() as usize;
+                    // Adding 127 carries into the top bit of every nonzero byte.
+                    let some = (eight & used) + 0x7f7f_7f7f_7f7f_7f7f;
+                    bad |= !some & used & 0x8080_8080_8080_8080 != 0;
+                    masks[at..at + 8].copy_from_slice(&(eight & used).to_le_bytes());
+                    bit += take * width;
+                }
+            }
+            from = to;
+        }
+        masks.truncate(count);
+        ensure!(!bad, "invalid member mask");
+        ensure!(
+            bit.div_ceil(8) == fields.len() && states == m.count as usize,
+            "invalid g1 block {i}"
+        );
+        Ok(!fields.is_empty())
+    }
     pub fn read(&self, i: usize, m: &FieldChainBlockMeta, mut emit: impl FnMut(u32)) -> Result<()> {
         if self.view {
             return self.visit(i, m, |g, _, _| emit(g));
@@ -558,6 +827,66 @@ mod tests {
             .flatten()
             .copied()
             .eq((0..raw.len() / 3).map(|i| read_u24_le_at(&raw, i as u64))));
+        // Whole records, with rows wherever the number of members changes.
+        let mut first = vec![0];
+        first.extend(
+            (1..map.sets.len() as u32)
+                .filter(|&g| map.full[g as usize] != map.full[g as usize - 1]),
+        );
+        first.push(map.sets.len() as u32);
+        #[cfg(target_arch = "x86_64")]
+        let fast = is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vbmi2")
+            && is_x86_feature_detected!("bmi2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let fast = false;
+        let packed = layer.packed.as_ref().unwrap();
+        for (i, m) in layer.metas.iter().enumerate() {
+            let mut want = Vec::new();
+            packed.masks(i, m, |g, mask| want.push((g, mask)))?;
+            for fast in [false, fast] {
+                let (mut ids, mut rows, mut masks) = (Vec::new(), Vec::new(), Vec::new());
+                let partial = packed.rows(i, m, &first, fast, &mut ids, &mut rows, &mut masks)?;
+                assert_eq!(partial, want.iter().any(|w| w.1 != map.full[w.0 as usize]));
+                if !partial {
+                    masks = ids.iter().map(|&g| map.full[g as usize]).collect();
+                }
+                assert!(want.iter().copied().eq(ids.iter().copied().zip(masks)));
+                for (j, &(from, bag)) in rows.iter().enumerate() {
+                    let to = rows.get(j + 1).map_or(ids.len(), |r| r.0 as usize);
+                    let range = first[bag as usize]..first[bag as usize + 1];
+                    assert!(ids[from as usize..to].iter().all(|g| range.contains(g)));
+                    assert!(to == ids.len() || !range.contains(&ids[to]));
+                }
+            }
+        }
+        // Every gap length, and gap lists that end within or between vectors.
+        #[cfg(target_arch = "x86_64")]
+        for n in (1..300).filter(|_| fast) {
+            let gaps = (0..n).map(|i| [0, 1, 127, 128, 16_383, 16_384, 90][i * i % 7]);
+            let (mut codes, mut want, mut next) = (Vec::new(), Vec::new(), 0);
+            for mut gap in gaps {
+                next += gap;
+                want.push(next);
+                next += 1;
+                while gap >= 128 {
+                    codes.push(gap as u8 | 128);
+                    gap >>= 7;
+                }
+                codes.push(gap as u8);
+            }
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            read_gaps(&codes, &mut a)?;
+            // SAFETY: checked above.
+            unsafe { wide::read_gaps(&codes, &mut b)? };
+            assert_eq!(a, want);
+            assert_eq!(b, want);
+            *codes.last_mut().unwrap() |= 128;
+            assert!(read_gaps(&codes, &mut a).is_err());
+            // SAFETY: checked above.
+            assert!(unsafe { wide::read_gaps(&codes, &mut b) }.is_err());
+        }
         let groups = layer.group_view()?;
         for (i, ids) in group_ids.iter().enumerate() {
             assert_eq!(groups.read_block_chains(i), *ids);

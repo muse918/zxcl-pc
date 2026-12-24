@@ -10,12 +10,17 @@
 //! Values and policies are bit-identical to the per-state kernels: edges are
 //! visited in graph order with a strict comparison, the lower placed piece wins
 //! ties, and reveal children are summed in the same order.
+//!
+//! Greedy sweeps of packed layers use two faster kernels with the same result:
+//! [`rows`] for all layers and [`late`] for layers 5 to 8. The code in this file
+//! remains for the boundary, unpacked layers, winner bits and stored policies.
 use crate::afterstate::{Afterstate, Fold};
 use crate::graph::{FieldGraph, FieldId, EMPTY_FIELD_ID};
 use crate::groups::Groups;
 use crate::huge::{Huge, Plain};
 use crate::layer_store::{FieldChainBlockMeta, FieldChainLayer};
 use crate::packed::Mapping;
+use crate::qstate::QStateIndex;
 use crate::{
     append_block_output_and_maybe_flush, append_block_output_and_maybe_flush_stride,
     flush_chunk_output, read_exact_at_file, write_all_at_file, FullMdpChunkResult,
@@ -27,6 +32,12 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+
+mod late;
+mod rows;
+mod structures;
+pub(crate) use late::Late;
+use rows::{Numbering, SlotCache};
 
 // A slot is `(placed + 1) << 18 | group`. Slot 0 always holds zero and stands
 // for a missing action.
@@ -79,10 +90,16 @@ pub(crate) struct Actions {
     // 8 qids per group. Unused entries point one past the last qid.
     members: Huge<u32>,
     widths: Vec<u8>,
+    numbering: Numbering,
 }
 
 impl Actions {
-    pub fn new(groups: &Groups, qfwd: &QForwardGraph, map: &Mapping) -> Result<Self> {
+    pub fn new(
+        index: &QStateIndex,
+        groups: &Groups,
+        qfwd: &QForwardGraph,
+        map: &Mapping,
+    ) -> Result<Self> {
         assert!(groups.len() <= 1 << PIECE_SHIFT);
         let qids = groups.by_qid.len();
         let by_qid: Vec<[u32; 2]> = (0..qids as u32)
@@ -113,6 +130,7 @@ impl Actions {
             rows,
             members,
             widths: groups.widths.clone(),
+            numbering: Numbering::new(index, groups)?,
         })
     }
 
@@ -351,7 +369,9 @@ struct Next<'a> {
     layer: &'a FieldChainLayer,
     // Block number of every field, NO_BLOCK if absent.
     block: Vec<u32>,
+    // At most one of the two, for the kernels in this file or for `rows`.
     ids: Option<IdCache>,
+    slots: Option<SlotCache>,
     values: &'a [f32],
     file: Option<File>,
 }
@@ -412,6 +432,11 @@ pub(crate) struct LayerSweep<'a> {
     terminal: &'a [f32],
     terminal_field: Option<FieldId>,
     gamma: f32,
+    // `improve` goes row by row, with AVX-512 loops if `wide`, and without next-layer
+    // values if `late` is set.
+    by_row: bool,
+    wide: bool,
+    late: Option<&'a Late>,
 }
 
 /// One target of a field: terminal vector or a stored block.
@@ -424,7 +449,9 @@ struct Target<'b> {
 
 impl<'a> LayerSweep<'a> {
     /// `None` unless the compact mode is active with the field kernels.
-    /// `cache_ids` may hold two bytes per next-layer value in RAM.
+    /// `cache_ids` may hold two bytes per next-layer value in RAM. `greedy` prepares
+    /// for `improve` without winner bits, otherwise for all other sweeps. `late` must
+    /// be ready for layer k. A greedy sweep then needs no `next_values`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         mode: Option<&'a Afterstate>,
@@ -435,12 +462,17 @@ impl<'a> LayerSweep<'a> {
         two_line_field: FieldId,
         next_values: Option<Values<'a>>,
         cache_ids: bool,
+        greedy: bool,
+        late: Option<&'a Late>,
         gamma: f32,
     ) -> Result<Option<Self>> {
         let Some((mode, actions)) = mode.and_then(|m| Some((m, m.actions.as_ref()?))) else {
             return Ok(None);
         };
-        let next = if k < 9 {
+        // The boundary has no groups, and unpacked layers have no rows.
+        let by_row = greedy && k != 0 && full[k].packed.is_some() && cfg!(target_endian = "little");
+        let late = late.filter(|late| by_row && late.ready(k));
+        let next = if k < 9 && late.is_none() {
             let layer = mode.compact(k + 1);
             let mut block = vec![NO_BLOCK; NUM_FIELDS];
             for (i, m) in layer.metas.iter().enumerate() {
@@ -468,8 +500,11 @@ impl<'a> LayerSweep<'a> {
             Some(Next {
                 layer,
                 block,
-                ids: cache_ids
+                ids: (cache_ids && !by_row)
                     .then(|| IdCache::new(layer, actions.groups))
+                    .transpose()?,
+                slots: (cache_ids && by_row)
+                    .then(|| SlotCache::new(layer, &actions.numbering))
                     .transpose()?,
                 values,
                 file,
@@ -491,6 +526,9 @@ impl<'a> LayerSweep<'a> {
                 _ => None,
             },
             gamma,
+            by_row,
+            wide: by_row && rows::wide(),
+            late,
         }))
     }
 
@@ -752,6 +790,16 @@ impl<'a> LayerSweep<'a> {
         ensure!(
             replay.is_none() || (policy_file.is_some() && self.can_replay()),
             "winner bits need a policy and packed layers"
+        );
+        if self.by_row && replay.is_none() && old_l0.is_none() {
+            return match self.late {
+                Some(late) => self.improve_late(late, range, out_file, policy_file),
+                None => self.improve_rows(range, out_file, policy_file),
+            };
+        }
+        ensure!(
+            self.late.is_none(),
+            "late layers support plain greedy sweeps"
         );
         let first = range.start;
         let blocks = range.len();

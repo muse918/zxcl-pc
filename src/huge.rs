@@ -8,6 +8,7 @@ use std::ops::{Deref, DerefMut};
 pub(crate) trait Plain: Copy {}
 impl Plain for u16 {}
 impl Plain for u32 {}
+impl Plain for u64 {}
 impl Plain for f32 {}
 
 pub(crate) struct Huge<T> {

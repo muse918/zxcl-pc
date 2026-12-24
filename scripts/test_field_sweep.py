@@ -97,9 +97,9 @@ class Case:
             raise RuntimeError(f"{args}\n{result.stdout}{result.stderr}")
         return result.stderr
 
-    def emit(self, gamma, fmt, kernel, ram):
+    def emit(self, gamma, fmt, kernel, ram, bits="1"):
         layers, ids = self.formats[fmt]
-        tag = f"emit-{gamma}-{fmt}-{kernel}-{ram}"
+        tag = f"emit-{gamma}-{fmt}-{kernel}-{ram}-{bits}"
         out, policy = self.root / f"{tag}-v", self.root / f"{tag}-p"
         log = self.run(
             *(BIN, "emit-full-mdp-layers-from-l0", self.graph, layers, V, out),
@@ -107,16 +107,17 @@ class Case:
             ZXCL_AFTERSTATE_INDEX=str(ids),
             ZXCL_FIELD_SWEEP=kernel,
             FULL_MDP_RAM_NEXT_LAYER=ram,
-            ZXCL_POLICY_BITS="1",
+            ZXCL_POLICY_BITS=bits,
         )
         assert ("kernel: field" in log) == (kernel == "1")
         # Keep the bits apart, so the remaining files compare one to one.
-        bits = self.root / f"{tag}-bits"
-        bits.mkdir()
+        kept = self.root / f"{tag}-bits"
+        kept.mkdir()
         for f in policy.glob("*.bits.bin"):
-            f.rename(bits / f.name)
-        assert len(list(bits.iterdir())) == (10 if (fmt, kernel) == ("g1", "1") else 0)
-        return out, policy, bits
+            f.rename(kept / f.name)
+        expected = 10 if (fmt, kernel, bits) == ("g1", "1", "1") else 0
+        assert len(list(kept.iterdir())) == expected
+        return out, policy, kept
 
     def seed(self, gamma, kernel, ram):
         # A used output directory would continue from its last vector.
@@ -186,6 +187,11 @@ def main(root):
             key: pool.submit(case.emit, key[0], key[1], "1", key[2])
             for key in product(GAMMAS, case.formats, "10")
         }
+        # Without winner bits packed layers use the row kernel.
+        rows = {
+            key: pool.submit(case.emit, key[0], "g1", "1", key[1], "0")
+            for key in product(GAMMAS, "10")
+        }
         seeds = {
             gamma: [
                 pool.submit(case.seed, gamma, *key) for key in ("01", "11", "10")
@@ -197,6 +203,9 @@ def main(root):
                 compare((gamma, key), want, got)
             if key[0] == "g1":
                 compare((gamma, key), emits[gamma, "g1", "1"].result()[2], trial.result()[2])
+        for (gamma, ram), trial in rows.items():
+            for want, got in zip(references[gamma].result()[:2], trial.result()):
+                compare((gamma, "rows", ram), want, got)
         for gamma, runs in seeds.items():
             assert len({r.result() for r in runs}) == 1, gamma
         print("greedy sweeps match", flush=True)
