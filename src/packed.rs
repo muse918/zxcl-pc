@@ -26,6 +26,8 @@ pub struct Members {
 
 pub struct Mapping {
     pub sets: Vec<Members>,
+    // sets[g].full, dense enough to stay in cache while decoding.
+    full: Vec<u8>,
     by_qid: Vec<(u32, u8)>,
 }
 static MAPPING: OnceLock<Mapping> = OnceLock::new();
@@ -42,7 +44,8 @@ impl Mapping {
             set.full |= 1 << n;
             by_qid.push((id, 1 << n));
         }
-        Self { sets, by_qid }
+        let full = sets.iter().map(|s| s.full).collect();
+        Self { sets, full, by_qid }
     }
     pub fn init(index: &QStateIndex) -> &'static Self {
         MAPPING.get_or_init(|| Self::new(index))
@@ -348,11 +351,64 @@ impl Packed {
         }
         offset
     }
+    /// Append the sorted group IDs of record i, skipping masks and the record
+    /// check. `visit` verifies the same record when its own layer is swept.
+    pub fn group_ids(&self, i: usize, ids: &mut Vec<u32>) -> Result<()> {
+        let (off, len, n, _) = self.entry(i);
+        let buf = &self.data[off..off + len];
+        let from = ids.len();
+        ids.reserve(n as usize);
+        let codes = if buf[0] & MASKS != 0 {
+            ensure!(len >= 7, "truncated mask record");
+            let start = u32_at(&buf[len - 4..]) as usize;
+            ensure!(start >= 2 && start < len - 4, "invalid mask offset");
+            &buf[1..start]
+        } else {
+            &buf[1..]
+        };
+        if buf[0] & BITMAP != 0 {
+            for (j, b) in codes.chunks(8).enumerate() {
+                let mut word = [0; 8];
+                word[..b.len()].copy_from_slice(b);
+                let mut w = u64::from_le_bytes(word);
+                while w != 0 {
+                    ids.push(64 * j as u32 + w.trailing_zeros());
+                    w &= w - 1;
+                }
+            }
+        } else {
+            let (mut next, mut gap, mut shift) = (0u32, 0u32, 0);
+            for &b in codes {
+                gap |= u32::from(b & 127) << shift;
+                if b < 128 {
+                    next += gap;
+                    ids.push(next);
+                    next += 1;
+                    (gap, shift) = (0, 0);
+                } else {
+                    shift += 7;
+                    ensure!(shift <= 14, "invalid group gap");
+                }
+            }
+        }
+        ensure!(ids.len() - from == n as usize, "invalid g1 block {i}");
+        Ok(())
+    }
     pub fn visit(
         &self,
         i: usize,
         m: &FieldChainBlockMeta,
         mut f: impl FnMut(u32, u8, &Members),
+    ) -> Result<()> {
+        let sets = &Mapping::get().sets;
+        self.masks(i, m, |g, mask| f(g, mask, &sets[g as usize]))
+    }
+    /// Decode and verify record i as (group, surviving member mask).
+    pub fn masks(
+        &self,
+        i: usize,
+        m: &FieldChainBlockMeta,
+        mut f: impl FnMut(u32, u8),
     ) -> Result<()> {
         let (off, len, n, hash) = self.entry(i);
         let buf = &self.data[off..off + len];
@@ -372,27 +428,24 @@ impl Packed {
         let mut groups = 0usize;
         let mut states = 0u32;
         let mut emit = |g: usize| -> Result<()> {
-            let members = map.sets.get(g).context("group out of range")?;
-            let mask = if masks.is_empty() || members.full == 1 {
-                members.full
+            let full = *map.full.get(g).context("group out of range")?;
+            let mask = if masks.is_empty() || full == 1 {
+                full
             } else {
                 let pos = mask_bits / 8;
                 let shift = mask_bits % 8;
-                let width = members.full.count_ones() as usize;
+                let width = full.count_ones() as usize;
                 let mut x = *masks.get(pos).context("truncated mask")? >> shift;
                 if shift + width > 8 {
                     x |= *masks.get(pos + 1).context("truncated mask")? << (8 - shift);
                 }
                 mask_bits += width;
-                x & members.full
+                x & full
             };
-            ensure!(
-                mask != 0 && mask & !members.full == 0,
-                "invalid member mask"
-            );
+            ensure!(mask != 0 && mask & !full == 0, "invalid member mask");
             states += mask.count_ones();
             groups += 1;
-            f(g as u32, mask, members);
+            f(g as u32, mask);
             Ok(())
         };
         if mode & BITMAP != 0 {

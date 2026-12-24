@@ -31,6 +31,8 @@ __pycache__/
 
 # Pre-reveal values for the optional compact solver
 *.after.f32.bin
+# Winner bits of intermediate policies
+*.policy.bits.bin
 
 # Fast graph-specific checkpoints and resumable index downloads
 .zxcl-build-v1

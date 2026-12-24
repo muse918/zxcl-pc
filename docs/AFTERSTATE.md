@@ -4,6 +4,8 @@ See [Packed state construction](PACKED.md) for the optional g1 format.
 It preserves qid order, embeds the afterstate index and supports conversion
 to the original u24 files. The u24 workflow described below stays available.
 
+The sweeps use the kernels described in [FIELD_SWEEP.md](FIELD_SWEEP.md).
+
 This option shares the expectation of a placement across all parents that
 produce the same field, available pair, four known tail pieces and pre-reveal
 bag. The player still sees the full queue before choosing a placement. No

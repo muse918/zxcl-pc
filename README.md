@@ -116,7 +116,8 @@ ZXCL_AFTERSTATE=1 ./scripts/solve_mdp.sh from-vstar
 The first command is optional and reads every pruned chain. The second creates a
 separate index and writes under `results/afterstate/` by default. See
 [Afterstate solver](docs/AFTERSTATE.md) for storage accounting, the optional
-reduced GMRES system, data formats and validation.
+reduced GMRES system, data formats and validation. Its sweeps work on whole
+fields and replay policies from packed bits, see [Field kernels](docs/FIELD_SWEEP.md).
 
 ## Using the included layer-0 V*
 

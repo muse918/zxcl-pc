@@ -1,5 +1,7 @@
 //! One value per field and pre-reveal chain. Policy offsets always use the original layer.
+use crate::field_sweep::Actions;
 use crate::layer_store::{read_u24_le_at, FieldChainBlockMeta, FieldChainLayer, FieldChainWriter};
+use crate::packed::Mapping;
 use crate::qstate::QStateIndex;
 use crate::{enumerate_qstates, enumerate_states, q_pruned_prefix, QForwardGraph};
 use anyhow::{ensure, Context, Result};
@@ -49,11 +51,17 @@ fn prefix(dir: &Path, k: usize) -> PathBuf {
 
 pub(crate) struct Afterstate {
     pub groups: Groups,
+    // Present unless ZXCL_FIELD_SWEEP=0 selects the per-state reference kernels.
+    pub actions: Option<Actions>,
     layers: Vec<FieldChainLayer>,
 }
 
 impl Afterstate {
-    pub fn from_env(index: &QStateIndex, full: &[FieldChainLayer]) -> Result<Option<Self>> {
+    pub fn from_env(
+        index: &QStateIndex,
+        qfwd: &QForwardGraph,
+        full: &[FieldChainLayer],
+    ) -> Result<Option<Self>> {
         let Some(dir) = env::var_os("ZXCL_AFTERSTATE_INDEX") else {
             return Ok(None);
         };
@@ -89,7 +97,38 @@ impl Afterstate {
             index.states.len(),
             groups.len()
         );
-        Ok(Some(Self { groups, layers }))
+        let field_sweep = match env::var("ZXCL_FIELD_SWEEP").as_deref() {
+            Err(_) | Ok("1") => true,
+            Ok("0") => false,
+            _ => anyhow::bail!("ZXCL_FIELD_SWEEP must be 0 or 1"),
+        };
+        let actions = field_sweep
+            .then(|| Actions::new(&groups, qfwd, Mapping::init(index)))
+            .transpose()?;
+        eprintln!(
+            "afterstate kernel: {}",
+            if field_sweep { "field" } else { "state" }
+        );
+        Ok(Some(Self {
+            groups,
+            actions,
+            layers,
+        }))
+    }
+
+    pub fn packed(&self) -> bool {
+        self.layers.iter().all(|l| l.packed.is_some())
+    }
+
+    /// The compact index of layer k, for k >= 1.
+    pub fn compact(&self, k: usize) -> &FieldChainLayer {
+        &self.layers[k - 1]
+    }
+
+    /// Terminal contribution per group for the field kernels, empty otherwise.
+    pub fn terminal(mode: Option<&Self>, table: &[[f32; 7]]) -> Vec<f32> {
+        mode.and_then(|m| m.actions.as_ref())
+            .map_or_else(Vec::new, |a| a.terminal(table))
     }
 
     pub fn layer<'a>(

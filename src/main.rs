@@ -4,8 +4,12 @@ mod afterstate;
 use afterstate::Afterstate;
 mod external_layer;
 mod fast_build;
+mod field_bench;
+mod field_sweep;
+use field_sweep::{replay_path, LayerSweep, Values};
 mod graph;
 mod groups;
+mod huge;
 mod layer_store;
 mod packed;
 mod packed_cmd;
@@ -7421,7 +7425,12 @@ fn run_solve_full_mdp_l0_f32(args: &[String]) -> Result<()> {
     if target_reuse_stats {
         print_mdp_target_reuse_stats(&l0_layers, &graph, two_line_field)?;
     }
-    let compact = Afterstate::from_env(&q_index, &l0_layers)?;
+    let compact = Afterstate::from_env(&q_index, &qfwd, &l0_layers)?;
+    let ids_max_bytes: u64 = env::var("FULL_MDP_RAM_NEXT_LAYER_MAX_GIB")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(96)
+        .saturating_mul(1 << 30);
     let mode = compact.as_ref();
     let layer0_for_l0 = &l0_layers[0];
     let mut aa_hist = VecDeque::<AndersonEntry>::new();
@@ -7454,6 +7463,7 @@ fn run_solve_full_mdp_l0_f32(args: &[String]) -> Result<()> {
         let reset_values = load_layer0_reset_dense(layer0_for_l0, &input_path, qstate_count)?;
         let terminal_reset_avg =
             build_terminal_reset_avg_table(&qfwd, &reset_values, gamma, qstate_count);
+        let terminal_groups = Afterstate::terminal(mode, &terminal_reset_avg);
         let mut iter_stats = FullMdpLayerStats::default();
         let mut layer0_stats = FullMdpLayerStats::default();
         let mut next_values_path_holder: Option<PathBuf> = None;
@@ -7530,6 +7540,17 @@ fn run_solve_full_mdp_l0_f32(args: &[String]) -> Result<()> {
             eprintln!("solve-full-mdp-l0-f32 iter={} layer={} parallel rayon_threads={} block_chunk={} lookup_group_chunks={} batch_chunks={} per_task_lookup_cache_mib={} next_backend={}",
                 iter, layer, rayon_threads, block_chunk, lookup_group_chunks, batch_chunks, per_task_cache_cap / (1024 * 1024), next_backend);
 
+            let field_sweep = LayerSweep::new(
+                mode,
+                layer,
+                &l0_layers,
+                &graph,
+                &terminal_groups,
+                two_line_field,
+                Values::pick(next_values_ram_ref, next_values_ref),
+                Values::ids_fit(next_values_ram_ref, ids_max_bytes),
+                gamma,
+            )?;
             let ranges: Vec<std::ops::Range<usize>> = (0..cur.metas.len())
                 .step_by(block_chunk)
                 .map(|s| s..(s + block_chunk).min(cur.metas.len()))
@@ -7547,6 +7568,10 @@ fn run_solve_full_mdp_l0_f32(args: &[String]) -> Result<()> {
                 let results: Vec<Result<FullMdpChunkResult>> = batch
                     .par_iter()
                     .map(|group| {
+                        if let Some(sweep) = &field_sweep {
+                            let range = group[0].start..group[group.len() - 1].end;
+                            return sweep.improve(range, &out_file, None, None, old_l0_for_delta);
+                        }
                         compute_full_mdp_range_group_f32_rolling(
                             layer,
                             mode,
@@ -8222,13 +8247,14 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let compact = Afterstate::from_env(&q_index, &full_layers)?;
+    let compact = Afterstate::from_env(&q_index, &qfwd, &full_layers)?;
     let mode = compact.as_ref();
     // Terminal reset uses the provided converged layer0 (not any prev-iteration file).
     let layer0 = &full_layers[0];
     let reset_values = load_layer0_reset_dense(layer0, &l0_values_path, qstate_count)?;
     let terminal_reset_avg =
         build_terminal_reset_avg_table(&qfwd, &reset_values, gamma, qstate_count);
+    let terminal_groups = Afterstate::terminal(mode, &terminal_reset_avg);
 
     let cache_cap_bytes = cache_gib
         .saturating_mul(1024)
@@ -8264,6 +8290,18 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
         qstate_count, gamma, cache_gib, ram_next_layer, l0_values_path.display(), out_dir.display(),
         policy_out_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "-".to_string()));
 
+    // Optional winner bits next to the u16 policy, for later fixed-policy sweeps.
+    let policy_bits = env::var("ZXCL_POLICY_BITS").as_deref() == Ok("1");
+    if let Some(dir) = policy_out_dir.as_ref() {
+        // Never leave the bits of an earlier policy beside a new one.
+        for layer in 0..=9 {
+            let old = replay_path(dir, layer);
+            if old.exists() {
+                fs::remove_file(&old)
+                    .with_context(|| format!("failed to remove {}", old.display()))?;
+            }
+        }
+    }
     let mut next_values_ram_holder: Option<Vec<f32>> = None;
     for layer in (0usize..=9).rev() {
         let layer_start = Instant::now();
@@ -8336,11 +8374,37 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
             .step_by(block_chunk)
             .map(|s| s..(s + block_chunk).min(cur.metas.len()))
             .collect();
+        let field_sweep = LayerSweep::new(
+            mode,
+            layer,
+            &full_layers,
+            &graph,
+            &terminal_groups,
+            two_line_field,
+            Values::pick(next_values_ram_ref, next_values_ref),
+            Values::ids_fit(next_values_ram_ref, ram_next_layer_max_bytes),
+            gamma,
+        )?;
+        let replay = match (&field_sweep, &policy_out_dir) {
+            (Some(sweep), Some(dir)) if policy_bits && sweep.can_replay() => {
+                Some(sweep.create_replay(&replay_path(dir, layer))?)
+            }
+            _ => None,
+        };
         let mut layer_stats = FullMdpLayerStats::default();
         for batch in ranges.chunks(batch_chunks) {
             let results: Vec<Result<FullMdpChunkResult>> = batch
                 .par_iter()
                 .map(|r| {
+                    if let Some(sweep) = &field_sweep {
+                        return sweep.improve(
+                            r.clone(),
+                            &out_file,
+                            policy_out_ref,
+                            replay.as_ref(),
+                            None,
+                        );
+                    }
                     compute_full_mdp_chunk_f32(
                         layer,
                         mode,
@@ -8371,6 +8435,9 @@ fn run_emit_full_mdp_layers_from_l0(args: &[String]) -> Result<()> {
             for res in results {
                 layer_stats.add(&res?.stats);
             }
+        }
+        if let (Some(sweep), Some((replay, file))) = (&field_sweep, &replay) {
+            sweep.finish_replay(replay, file)?;
         }
         let actual = fs::metadata(&out_path)?.len();
         if actual != expected_layer_bytes {
@@ -8767,6 +8834,13 @@ impl FixedPolicySweep<'_> {
     fn apply_terminal(&self, terminal_reset_avg: &[[f32; 7]]) -> Result<Vec<f32>> {
         let apply_start = Instant::now();
         let layer0 = &self.full_layers[0];
+        let terminal_groups = Afterstate::terminal(self.compact, terminal_reset_avg);
+        // Winner bits replace the u16 policy files when every layer has them.
+        let use_bits = self
+            .compact
+            .is_some_and(|m| m.actions.is_some() && m.packed())
+            && env::var("ZXCL_POLICY_BITS").as_deref() != Ok("0")
+            && (0..=9).all(|k| replay_path(self.policy_dir, k).exists());
 
         // I/O diet: a layer whose size plus the currently pinned next layer fits the pair
         // budget is accumulated directly in RAM (no scratch write, no pin read-back). With
@@ -8846,21 +8920,26 @@ impl FixedPolicySweep<'_> {
                     })
                 });
             let out_file_ref: Option<&File> = out_file_holder.as_deref();
-            let policy_path = mdp_policy_u16_path(self.policy_dir, layer);
-            let policy_file = File::open(&policy_path)
-                .with_context(|| format!("failed to open {}", policy_path.display()))?;
-            let expected_policy_bytes = cur
-                .total_states
-                .checked_mul(2)
-                .context("policy size overflow")?;
-            let policy_actual = policy_file.metadata()?.len();
-            anyhow::ensure!(
-                policy_actual == expected_policy_bytes,
-                "policy size mismatch {}: got {}, expected {}",
-                policy_path.display(),
-                policy_actual,
-                expected_policy_bytes
-            );
+            let policy_file = if use_bits {
+                None
+            } else {
+                let policy_path = mdp_policy_u16_path(self.policy_dir, layer);
+                let policy_file = File::open(&policy_path)
+                    .with_context(|| format!("failed to open {}", policy_path.display()))?;
+                let expected_policy_bytes = cur
+                    .total_states
+                    .checked_mul(2)
+                    .context("policy size overflow")?;
+                let policy_actual = policy_file.metadata()?.len();
+                anyhow::ensure!(
+                    policy_actual == expected_policy_bytes,
+                    "policy size mismatch {}: got {}, expected {}",
+                    policy_path.display(),
+                    policy_actual,
+                    expected_policy_bytes
+                );
+                Some(policy_file)
+            };
 
             let next_layer_ref = if layer < 9 {
                 Some(Afterstate::layer(self.compact, self.full_layers, layer + 1))
@@ -8894,17 +8973,41 @@ impl FixedPolicySweep<'_> {
                 .step_by(self.block_chunk)
                 .map(|s| s..(s + self.block_chunk).min(cur.metas.len()))
                 .collect();
+            let field_sweep = LayerSweep::new(
+                self.compact,
+                layer,
+                self.full_layers,
+                self.graph,
+                &terminal_groups,
+                self.two_line_field,
+                Values::pick(next_values_ram_ref, next_values_ref),
+                !mmap_spill && Values::ids_fit(next_values_ram_ref, ram_pair_max_bytes),
+                self.gamma,
+            )?;
+            let replay = match &field_sweep {
+                Some(sweep) if use_bits => {
+                    Some(sweep.open_replay(&replay_path(self.policy_dir, layer))?)
+                }
+                _ => None,
+            };
             let mut layer_stats = FullMdpLayerStats::default();
             for batch in ranges.chunks(batch_chunks) {
                 let results: Vec<Result<FullMdpChunkResult>> = batch
                     .par_iter()
                     .map(|r| {
+                        if let (Some(sweep), Some(replay)) = (&field_sweep, &replay) {
+                            return sweep.replay(r.clone(), replay, out_file_ref, ram_out);
+                        }
+                        let policy_file = policy_file.as_ref().expect("opened without bits");
+                        if let Some(sweep) = &field_sweep {
+                            return sweep.evaluate(r.clone(), policy_file, out_file_ref, ram_out);
+                        }
                         compute_fixed_policy_chunk_f32(
                             layer,
                             self.compact,
                             r.clone(),
                             cur,
-                            &policy_file,
+                            policy_file,
                             out_file_ref,
                             ram_out,
                             self.graph,
@@ -9003,8 +9106,9 @@ impl FixedPolicySweep<'_> {
             )?,
         };
         eprintln!(
-            "  fixed-policy apply done elapsed={:.1}s",
-            apply_start.elapsed().as_secs_f64()
+            "  fixed-policy apply done elapsed={:.1}s policy={}",
+            apply_start.elapsed().as_secs_f64(),
+            if use_bits { "bits" } else { "u16" }
         );
         Ok(y)
     }
@@ -9112,7 +9216,7 @@ fn run_apply_fixed_policy_boundary(args: &[String]) -> Result<()> {
     let l0_reset_qids = layer0_reset_block_qids(&full_layers[0])?;
     let x = load_boundary_vector(&x_arg, full_layers[0].total_states)?;
 
-    let compact = Afterstate::from_env(&q_index, &full_layers)?;
+    let compact = Afterstate::from_env(&q_index, &qfwd, &full_layers)?;
     let sweep = FixedPolicySweep {
         compact: compact.as_ref(),
         graph: &graph,
@@ -9288,7 +9392,7 @@ fn run_pi_policy_eval_gmres(args: &[String]) -> Result<()> {
     let l0_reset_qids = layer0_reset_block_qids(&full_layers[0])?;
     let full_n = full_layers[0].total_states as usize;
 
-    let compact = Afterstate::from_env(&q_index, &full_layers)?;
+    let compact = Afterstate::from_env(&q_index, &qfwd, &full_layers)?;
     let sweep = FixedPolicySweep {
         compact: compact.as_ref(),
         graph: &graph,
@@ -14585,6 +14689,7 @@ fn main() -> Result<()> {
         "afterstate-index" | "afterstate-stats" => afterstate::run(&args),
         "pack-pruned" | "unpack-pruned" | "check-packed" => packed_cmd::convert(&args),
         "build-fast" => fast_build::run(&args),
+        "bench-field-sweep" => field_bench::run(&args),
         "build-rgraph" => run_build_rgraph(&args),
         "build-prefix-q" => run_build_prefix_q(&args),
         "build-prefix" => {

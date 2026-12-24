@@ -18,8 +18,14 @@ RESULTS=${RESULTS_DIR:-"$DATA/results"}
 AFTERSTATE=${ZXCL_AFTERSTATE:-0}
 AFTER_INDEX=${AFTERSTATE_INDEX_DIR:-"$DATA/afterstate_index_v1"}
 export ZXCL_REDUCED_GMRES=${ZXCL_REDUCED_GMRES:-0}
+export ZXCL_POLICY_BITS=${ZXCL_POLICY_BITS:-1}
+export ZXCL_FIELD_SWEEP=${ZXCL_FIELD_SWEEP:-1}
 # This internal Rust switch is set only after checking the index below.
 unset ZXCL_AFTERSTATE_INDEX
+if [[ "$ZXCL_POLICY_BITS" != 0 && "$ZXCL_POLICY_BITS" != 1 ]]; then
+  echo "ZXCL_POLICY_BITS must be 0 or 1" >&2
+  exit 2
+fi
 if [[ "$ZXCL_REDUCED_GMRES" != 0 && "$ZXCL_REDUCED_GMRES" != 1 ]]; then
   echo "ZXCL_REDUCED_GMRES must be 0 or 1" >&2
   exit 2
@@ -162,6 +168,8 @@ ZXCL_AFTERSTATE=$AFTERSTATE
 ZXCL_PACKED=$PACKED
 AFTERSTATE_INDEX_DIR=$AFTER_INDEX
 ZXCL_REDUCED_GMRES=$ZXCL_REDUCED_GMRES
+ZXCL_FIELD_SWEEP=$ZXCL_FIELD_SWEEP
+ZXCL_POLICY_BITS=$ZXCL_POLICY_BITS
 ZXCL_SCRATCH_DIR=$SCRATCH
 GRAPH_BIN=$GRAPH
 PRUNED_DIR=$PRUNED
@@ -296,7 +304,7 @@ finalize() {
   if [[ "$AFTERSTATE" == 1 ]]; then afterstate_index; fi
   mkdir -p "$RESULTS/vstar_full" "$RESULTS/policy_final"
 
-  "$BIN" emit-full-mdp-layers-from-l0 \
+  ZXCL_POLICY_BITS=0 "$BIN" emit-full-mdp-layers-from-l0 \
     "$GRAPH" "$PRUNED" "$vstar" "$RESULTS/vstar_full" \
     "$MDP_GAMMA" "$CACHE_GIB" "$RESULTS/policy_final"
 
@@ -338,7 +346,7 @@ from_vstar() {
   if [[ "$AFTERSTATE" == 1 ]]; then afterstate_index; fi
   mkdir -p "$RESULTS/vstar_full" "$RESULTS/policy_final"
   cp "$VSTAR_INPUT" "$RESULTS/vstar_boundary.f32.bin"
-  "$BIN" emit-full-mdp-layers-from-l0 \
+  ZXCL_POLICY_BITS=0 "$BIN" emit-full-mdp-layers-from-l0 \
     "$GRAPH" "$PRUNED" "$VSTAR_INPUT" "$RESULTS/vstar_full" \
     "$MDP_GAMMA" "$CACHE_GIB" "$RESULTS/policy_final"
 
