@@ -65,6 +65,11 @@ impl FieldGraph {
             .map(|i| i as FieldId)
     }
 
+    /// The field whose arrival in layer 5 completes a two-line perfect clear.
+    pub fn two_line_field(&self) -> FieldId {
+        self.hash_lookup(TWO_LINE_HASH).unwrap_or(11335)
+    }
+
     pub fn summary(&self) -> GraphSummary {
         let mut edge_count_by_piece = [0u64; PIECE_COUNT];
         let mut max_degree_by_piece = [0u32; PIECE_COUNT];

@@ -6194,6 +6194,7 @@ pub fn external_step_q_live_frontier_spill(
     output_prefix: &Path,
     work_dir: &Path,
     cfg: QLiveFrontierSpillConfig,
+    inject_full_q_field: Option<FieldId>,
 ) -> Result<u64> {
     std::fs::create_dir_all(work_dir)?;
     let start = Instant::now();
@@ -6413,6 +6414,15 @@ pub fn external_step_q_live_frontier_spill(
             output_states += n;
             finalized_fields += 1;
         }
+    }
+    if let Some(field) = inject_full_q_field {
+        let qids: Vec<u32> = (0..q_index.states.len() as u32).collect();
+        spool.write_field(field, &qids)?;
+        output_states += qids.len() as u64;
+        eprintln!(
+            "q live frontier-spill injected full-q terminal field={field} qstates={}",
+            qids.len()
+        );
     }
     spill.flush()?;
     spool.flush()?;

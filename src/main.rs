@@ -2374,8 +2374,8 @@ fn run_external_step_q_live(args: &[String]) -> Result<()> {
 }
 
 fn run_external_step_q_live_frontier_spill(args: &[String]) -> Result<()> {
-    if args.len() < 7 || args.len() > 10 {
-        eprintln!("usage: {} external-step-q-live-frontier-spill <rgraph.bin> <qrevclass.bin> <q_input_layer_prefix> <q_output_layer_prefix> <work_dir> [global_live_class_limit] [per_field_class_limit] [max_spills_per_parent]", args[0]);
+    if args.len() < 7 || args.len() > 11 {
+        eprintln!("usage: {} external-step-q-live-frontier-spill <rgraph.bin> <qrevclass.bin> <q_input_layer_prefix> <q_output_layer_prefix> <work_dir> [global_live_class_limit] [per_field_class_limit] [max_spills_per_parent] [inject_full_q_field_id]", args[0]);
         std::process::exit(2);
     }
     let rgraph_path = &args[2];
@@ -2398,6 +2398,11 @@ fn run_external_step_q_live_frontier_spill(args: &[String]) -> Result<()> {
     } else {
         2u32
     };
+    let inject_full_q_field = args
+        .get(10)
+        .map(|s| s.parse::<FieldId>())
+        .transpose()
+        .context("invalid inject_full_q_field_id")?;
 
     eprintln!("loading reverse graph from {rgraph_path}...");
     let rgraph = load_reverse_graph(rgraph_path)?;
@@ -2423,7 +2428,7 @@ fn run_external_step_q_live_frontier_spill(args: &[String]) -> Result<()> {
         per_field_class_limit,
         max_spills_per_parent,
     };
-    eprintln!("running external q live frontier-spill output={} work_dir={} global_live_class_limit={} per_field_class_limit={} max_spills_per_parent={}...", output_prefix.display(), work_dir.display(), global_live_class_limit, per_field_class_limit, max_spills_per_parent);
+    eprintln!("running external q live frontier-spill output={} work_dir={} global_live_class_limit={} per_field_class_limit={} max_spills_per_parent={} inject_full_q_field={:?}...", output_prefix.display(), work_dir.display(), global_live_class_limit, per_field_class_limit, max_spills_per_parent, inject_full_q_field);
     external_step_q_live_frontier_spill(
         &rgraph,
         &layer,
@@ -2432,6 +2437,7 @@ fn run_external_step_q_live_frontier_spill(args: &[String]) -> Result<()> {
         &output_prefix,
         &work_dir,
         cfg,
+        inject_full_q_field,
     )?;
     Ok(())
 }
@@ -4044,6 +4050,7 @@ fn run_forward_prune_q(args: &[String]) -> Result<()> {
         two_line_field, EMPTY_FIELD_ID
     );
 
+    fast_build::require_two_line(&graph, &backward_dir)?;
     let b0 = q_layer_prefix(&backward_dir, 0);
     let f0 = q_pruned_prefix(&output_dir, 0);
     eprintln!(
@@ -14643,6 +14650,7 @@ fn print_usage(program: &str) {
     eprintln!("  {program} <graph.bin> <rgraph.bin> [out_dir]");
     eprintln!("  {program} build-prefix <graph.bin> <rgraph.bin> <out_dir>");
     eprintln!("  {program} build-rgraph <graph.bin> <rgraph.bin>");
+    eprintln!("  {program} two-line-field <graph.bin>");
     eprintln!("  {program} build-prefix-q <rgraph.bin> <out_dir>");
     eprintln!("  {program} stats-layer <layer_prefix>");
     eprintln!("  {program} check-forward-pruned-removed <backward_layer_dir> <pruned_layer_dir> [sample_n=10] [start_layer=0] [end_layer=9] [graph_bin=graph.bin]
@@ -14669,7 +14677,7 @@ fn print_usage(program: &str) {
     eprintln!("  {program} external-step-q-preq-frontier-direct <rgraph.bin> <q_input_layer_prefix> <q_output_layer_prefix> <work_dir> [vec_to_bitset_threshold]");
     eprintln!("  {program} external-step-q-preq-frontier-spill <rgraph.bin> <q_input_layer_prefix> <q_output_layer_prefix> <work_dir> [vec_to_bitset_threshold] [hot_cap_gib] [inject_full_q_field_id]");
     eprintln!("  {program} external-step-q-preq-frontier-spill-target-shard <rgraph.bin> <q_input_layer_prefix> <q_output_layer_prefix> <work_dir> [vec_to_bitset_threshold] [total_hot_cap_gib] [inject_full_q_field_id|-1] [num_shards] [target_bucket_size] [refine_passes]");
-    eprintln!("  {program} external-step-q-live-frontier-spill <rgraph.bin> <qrevclass.bin> <q_input_layer_prefix> <q_output_layer_prefix> <work_dir> [global_live_class_limit] [per_field_class_limit] [max_spills_per_parent]");
+    eprintln!("  {program} external-step-q-live-frontier-spill <rgraph.bin> <qrevclass.bin> <q_input_layer_prefix> <q_output_layer_prefix> <work_dir> [global_live_class_limit] [per_field_class_limit] [max_spills_per_parent] [inject_full_q_field_id]");
     eprintln!("  {program} q-live-frontier-spill-sim <rgraph.bin> <qrevclass.bin> <q_input_layer_prefix> [global_live_class_limit] [per_field_class_limit] [max_spills_per_parent]");
     eprintln!("  {program} emit-full-mdp-layers-from-l0 <graph.bin> <pruned_layer_dir> <l0_values.f32> <out_dir> [gamma=1.0] [dense_cache_gib=32] [policy_out_dir]");
     eprintln!("  {program} apply-fixed-policy-boundary <graph.bin> <pruned_layer_dir> <policy_dir> <x.f32|zero> <y_out.f32> <scratch_dir> [gamma=1.0] [dense_cache_gib=16] [compare.f32]");
@@ -14691,6 +14699,11 @@ fn main() -> Result<()> {
         "build-fast" => fast_build::run(&args),
         "bench-field-sweep" => field_bench::run(&args),
         "build-rgraph" => run_build_rgraph(&args),
+        "two-line-field" => {
+            let path = args.get(2).context("expected graph.bin")?;
+            println!("{}", FieldGraph::load_graph_bin(path)?.two_line_field());
+            Ok(())
+        }
         "build-prefix-q" => run_build_prefix_q(&args),
         "build-prefix" => {
             let mut legacy = vec![args[0].clone()];

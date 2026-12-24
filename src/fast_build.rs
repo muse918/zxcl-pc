@@ -10,7 +10,7 @@ fn packed_mode() -> Result<bool> {
         _ => anyhow::bail!("ZXCL_PACKED must be 0 or 1"),
     }
 }
-use crate::graph::{FieldGraph, EMPTY_FIELD_ID, NUM_FIELDS, TWO_LINE_HASH};
+use crate::graph::{FieldGraph, EMPTY_FIELD_ID, NUM_FIELDS};
 use crate::layer_store::{FieldChainLayer, FieldChainWriter};
 use crate::qgraph::{build_qforward_graph, QForwardGraph};
 use crate::qstate::{enumerate_qstates, QStateIndex};
@@ -25,6 +25,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 const MISSING: u32 = u32::MAX;
+// Signature of a field that wins with every queue. No edge encodes to it.
+const WIN: u32 = u32::MAX;
 
 #[inline]
 fn mark(bits: &mut [u64], id: u32) {
@@ -308,6 +310,9 @@ fn build_layer(
     let mut keys: HashMap<Vec<u32>, u32> = HashMap::new();
     let mut fields: Vec<(u32, u32)> = Vec::new();
     let mut sig = Vec::new();
+    // The two-line clear ends the path. B5 holds its field with every queue,
+    // like B10 holds the empty field. Its own edges are never played.
+    let two = (k == 5).then(|| graph.two_line_field());
     for field in 0..graph.offsets.len() as u32 {
         sig.clear();
         for p in 0..7u8 {
@@ -317,6 +322,10 @@ fn build_layer(
                     sig.push((id << 3) | p as u32);
                 }
             }
+        }
+        if Some(field) == two {
+            sig.clear();
+            sig.push(WIN);
         }
         if sig.is_empty() {
             continue;
@@ -357,7 +366,12 @@ fn build_layer(
             .map_init(
                 || (vec![0u64; child.words], vec![0u64; current.words()]),
                 |(union, out), signature| {
-                    preimage(signature, child, reverse, union, out);
+                    if signature[0] == WIN {
+                        out.fill(0);
+                        (0..current.reps.len() as u32).for_each(|c| mark(out, c));
+                    } else {
+                        preimage(signature, child, reverse, union, out);
+                    }
                     encode(out)
                 },
             )
@@ -414,21 +428,54 @@ fn backward(
     Ok(())
 }
 
+const MARKER: &str = ".zxcl-build-v1";
+// Ends every marker, also those of build_mdp.sh. A marker without it is from
+// a version whose backward pass did not count the two-line clear as a win.
+const RULES: &str = " two-line";
+
+fn current_rules(dir: &Path, found: &str) -> Result<()> {
+    ensure!(
+        found.trim_end().ends_with(RULES),
+        "{} was built without the two-line terminal and lacks states. Select a fresh directory",
+        dir.display()
+    );
+    Ok(())
+}
+
 // Bind checkpoints to the source graph and the construction mode. Never adopt
 // an existing directory of unverified layers as a partial build.
 fn checkpoint(dir: &Path, identity: &str, create: bool) -> Result<()> {
-    let marker = dir.join(".zxcl-build-v1");
+    let identity = format!("{identity}{RULES}");
+    let marker = dir.join(MARKER);
     if !marker.exists() && create {
         fs::create_dir_all(dir)?;
         ensure!(fs::read_dir(dir)?.next().is_none(),
             "unrecognized existing data in {}. Use a fresh directory or verify the published index with build_fast.sh verify", dir.display());
         File::create_new(&marker)?.write_all(identity.as_bytes())?;
     }
+    let found =
+        fs::read_to_string(&marker).with_context(|| format!("missing {}", marker.display()))?;
+    current_rules(dir, &found)?;
     ensure!(
-        fs::read_to_string(&marker).with_context(|| format!("missing {}", marker.display()))?
-            == identity,
+        found == identity,
         "graph or build mode changed for {}. Select a fresh directory",
         dir.display()
+    );
+    Ok(())
+}
+
+// Raw backward layers carry the rule in their data. Without the two-line
+// terminal in layer 5, layers 4 to 0 lack every state that needs it.
+pub(crate) fn require_two_line(graph: &FieldGraph, dir: &Path) -> Result<()> {
+    let prefix = q_layer_prefix(dir, 5);
+    let two = graph.two_line_field();
+    ensure!(
+        FieldChainLayer::open_index_only(&prefix)?
+            .metas
+            .iter()
+            .any(|m| m.field_id == two && m.count as usize == crate::CHECK_QSTATE_COUNT),
+        "{} was built without the two-line terminal. Rebuild backward layers 5 to 0",
+        prefix.display()
     );
     Ok(())
 }
@@ -481,6 +528,9 @@ pub fn run(args: &[String]) -> Result<()> {
             matches!(stage, "all" | "backward"),
         )?;
     }
+    if stage == "prune-original" {
+        require_two_line(&graph, dir)?;
+    }
     if !matches!(stage, "backward" | "check") {
         let mode = match stage {
             "all" | "prune" | "lean" => "forward".into(),
@@ -490,6 +540,16 @@ pub fn run(args: &[String]) -> Result<()> {
                     std::env::var("ZXCL_STEP_FROM")
                         .context("set ZXCL_STEP_FROM to a trusted pruned directory")?,
                 );
+                // The published index has no marker, nor has one of an earlier
+                // build_mdp.sh, whose layers 0 to 3 lack states.
+                if from.join(MARKER).exists() {
+                    current_rules(&from, &fs::read_to_string(from.join(MARKER))?)?;
+                } else if matches!(single, Some("1" | "2" | "3" | "4")) {
+                    eprintln!(
+                        "note: {} has no marker. If an earlier build_mdp.sh made it, this layer will lack states",
+                        from.display()
+                    );
+                }
                 format!("step {}", from.canonicalize()?.display())
             }
             _ => "export".into(),
@@ -1021,7 +1081,7 @@ fn forward_layer(
     source_budget: usize,
 ) -> Result<()> {
     let start_time = Instant::now();
-    let two = graph.hash_lookup(TWO_LINE_HASH).unwrap_or(11335);
+    let two = graph.two_line_field();
     let mut fields = filter.fields();
     let mut rank = vec![MISSING; NUM_FIELDS];
     if let Some(cur) = cur {
@@ -1326,6 +1386,17 @@ fn audit(
         let mut allowed = vec![0; table.words];
         let mut possible = vec![0; child.words];
         let mut choices: Vec<_> = (0..7).map(|_| vec![0; child.words]).collect();
+        let two = (k == 5).then(|| graph.two_line_field());
+        if let Some(two) = two {
+            let id = table.by_field[two as usize];
+            if id != MISSING {
+                union_row(&mut allowed, table.row(id));
+            }
+            ensure!(
+                (0..classes.reps.len() as u32).all(|c| has(&allowed, c)),
+                "B5 lacks the two-line terminal field={two}"
+            );
+        }
         for _ in 0..table.active.len().min(1024) {
             let f = table.active[rng.gen_range(table.active.len() as u64) as usize];
             allowed.fill(0);
@@ -1342,11 +1413,12 @@ fn audit(
             }
             for _ in 0..256 {
                 let qid = rng.gen_range(index.states.len() as u64) as u32;
-                let full = (0..7u8).any(|p| {
-                    q.records_for(qid, p)
-                        .iter()
-                        .any(|rec| has(&choices[p as usize], next.of[rec.child_qid as usize]))
-                });
+                let full = Some(f) == two
+                    || (0..7u8).any(|p| {
+                        q.records_for(qid, p)
+                            .iter()
+                            .any(|rec| has(&choices[p as usize], next.of[rec.child_qid as usize]))
+                    });
                 let compact = has(&allowed, classes.of[qid as usize]);
                 ensure!(compact == full, "mismatch at B{k} field={f} qid={qid}");
                 tested += 1;

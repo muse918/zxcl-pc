@@ -136,7 +136,9 @@ ZXCL_BUILD_MIB=128 ZXCL_SOURCE_MIB=128 RAYON_NUM_THREADS=7 \
 The benchmark alternates order, includes a cache-off case, reports both
 layer and process times, and checks the last outputs byte for byte. It
 stores all trial outputs and one restored layer in temporary scratch.
-BASELINE_BIN optionally points to a previous release for the raw path.
+BASELINE_BIN optionally points to a previous release for the raw path. It
+must accept the marker in FAST_BACKWARD_DIR, which releases without the
+two-line terminal in B5 do not.
 
 ### Public data measurements and estimates
 

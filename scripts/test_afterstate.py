@@ -19,6 +19,21 @@ EMPTY = 15185705
 V = ROOT / "precomputed/vstar_layer0.f32.bin"
 
 
+def write_layer(prefix, blocks):
+    """Write sorted (field, u24 qids) blocks as a field index and its chains."""
+    offset = 0
+    with prefix.with_suffix(".field_index.bin").open("wb") as index, prefix.with_suffix(
+        ".chains.u24.bin"
+    ).open("wb") as ids:
+        states = sum(len(b) // 3 for _, b in blocks)
+        index.write(struct.pack("<8sIIQ", b"FCHNIDX1", 1, len(blocks), states))
+        for fid, block in blocks:
+            n = len(block) // 3
+            index.write(struct.pack("<IIQ", fid, n, offset))
+            ids.write(block)
+            offset += n
+
+
 def fixture(root):
     graph = root / "graph.bin"
     with graph.open("wb") as out:
@@ -31,13 +46,17 @@ def fixture(root):
                 for edge in edges:
                     out.write(edge.to_bytes(3, "little"))
 
-        field(0xFFFFF, lambda p: [])  # two-line terminal
+        # Two-line terminal. Its own edge does not make it an ordinary field.
+        field(0xFFFFF, lambda p: [12] if p == 0 else [])
         for k in range(1, 10):
             for i in range(2):
 
                 def edges(p):
                     if k == 9:
                         return [EMPTY] if p % 3 != i else []
+                    # With pieces 0 to 2 only the two-line clear can win.
+                    if k == 4 and p < 3:
+                        return [0] if p < 2 else []
                     if k == 4 and p % 3 == i:
                         return [0, 2 * k + 1, 2 * k + 2]
                     return [2 * k + 1, 2 * k + 2] if (p + i) % 4 else [2 * k + 2]
@@ -58,25 +77,7 @@ def fixture(root):
             if k == 0
             else [(2 * k - 1, partial[0]), (2 * k, partial[1])]
         )
-        prefix = pruned / f"layer{k}q_pruned"
-        offset = 0
-        with prefix.with_suffix(".field_index.bin").open(
-            "wb"
-        ) as index, prefix.with_suffix(".chains.u24.bin").open("wb") as ids:
-            index.write(
-                struct.pack(
-                    "<8sIIQ",
-                    b"FCHNIDX1",
-                    1,
-                    len(blocks),
-                    sum(len(b) // 3 for _, b in blocks),
-                )
-            )
-            for fid, block in blocks:
-                n = len(block) // 3
-                index.write(struct.pack("<IIQ", fid, n, offset))
-                ids.write(block)
-                offset += n
+        write_layer(pruned / f"layer{k}q_pruned", blocks)
     return graph, pruned
 
 

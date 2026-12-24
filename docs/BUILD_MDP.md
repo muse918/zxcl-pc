@@ -90,11 +90,20 @@ and writes the quotient-chain forward/reverse graphs.
 
 `backward` starts at the terminal perfect-clear field, constructs layers 9 and 8 in
 memory, then expands layers 7 through 0 with the external-memory frontier-spill path.
+Layer 5 also gets the two-line perfect-clear field with every queue, since reaching it
+after five pieces is a win.
 The resulting `backward/layerKq.*` files are a terminal-reachable superset.
 
 `prune` intersects that superset with forward reachability from the empty boundary and
 the forced-continuation condition. The resulting
 `forward_pruned/layerKq_pruned.*` files define the final MDP index.
+
+Earlier versions of this script left out the two-line field, so their layers 0 to 4
+lack states that the published index has. `backward` and `prune` stop if they find
+backward layers 0 to 5 without the marker of the current version. Move these six
+layers aside and rerun. Layers 6 to 9 are reused. `prune` also stops if
+`forward_pruned/` has any layer file but not that marker. It neither replaces such
+layers nor reports them as done. Set a fresh PRUNED_DIR.
 
 Validate the expected layer count before solving:
 

@@ -95,16 +95,27 @@ skip the new backward pass. Set BACKWARD_DIR if necessary.
 PRUNED_DIR="$ZXCL_DATA_DIR/new-pruned" ./scripts/build_fast.sh prune-original
 ```
 
+These backward files must come from the current `build_mdp.sh`. The command
+refuses a layer 5 without the two-line terminal.
+
+Indexes and backward files built by earlier versions of either script lack
+the states that win only by the two-line clear. That affects pruned layers 0
+to 4 and backward layers 0 to 4. The published index has these states, so an
+old build does not match its checksums. The build stages refuse directories
+of earlier versions by their marker, except an unmarked `step-K` source (see
+below). Use fresh directories, or `reuse` for the published index. Conversion
+and the solver do not check this.
+
 Each new output directory must initially be empty. Completed layers can be
 reused when restarting with the same graph and mode. A marker records the
-graph checksum and format. Legacy inputs and a supplied step source must
-remain unchanged. Use one writer per directory. The builder writes a
-temporary directory for each backward layer and publishes the forward index
-last. Interrupted writes may leave temporary files, or a chains file with
-no index. Move incomplete outputs aside before resuming. The marker checks
-identity, not the integrity of every byte. Use `verify` for a full comparison
-with the published reference. Use new solver output and cache directories
-when switching graphs or indexes.
+graph checksum, format and terminal rules. Legacy inputs and a supplied step
+source must remain unchanged. Use one writer per directory. The builder
+writes a temporary directory for each backward layer and publishes the
+forward index last. Interrupted writes may leave temporary files, or a chains
+file with no index. Move incomplete outputs aside before resuming. The marker
+checks identity, not the integrity of every byte. Use `verify` for a full
+comparison with the published reference. Use new solver output and cache
+directories when switching graphs or indexes.
 
 ## Algorithm
 
@@ -114,6 +125,10 @@ when switching graphs or indexes.
   be played before the terminal. B4 through B9 project qids accordingly.
   B0 through B3 retain the full bag and queue. This is Boolean reachability.
   The solver still sees every available observation.
+- B5 contains the two-line field with every possible queue, whether or not
+  the graph gives that field edges of its own. A placement into it is a win,
+  so B4 holds each queue that can make it. The forward pass ends the path
+  there and never lists the field in F5.
 - Each backward layer interns the exact sorted set of (placed piece, child
   pattern) edges for each field. For a given piece the builder unions the
   child masks, then takes the reverse transition once. A short row stores
@@ -141,9 +156,11 @@ python3 scripts/test_fast_build.py
 ```
 
 The unit test exhausts the projected queue transitions. The integration
-test uses a small synthetic edge set with the real field count, runs
-both construction pipelines and compares all 20 files byte for byte.
-It also checks legacy backward input, checkpoint reuse and graph changes.
+test uses a small synthetic edge set with the real field count. It computes
+the index in Python from the queue rules, runs both construction pipelines
+and compares all 20 files byte for byte. In layers 0 to 4 some states win
+only by the two-line clear. It also checks legacy backward input, checkpoint
+reuse, graph changes and the refusal of directories from earlier versions.
 
 For a bounded experiment using the standard graph, select a separate data
 root for backward and diagnostic output. The following fetches only F8,
@@ -158,11 +175,17 @@ PRUNED_DIR="$ZXCL_DATA_DIR/forward_step" ./scripts/build_fast.sh verify --layers
 ```
 
 `step-K` reads the previous layer from ZXCL_STEP_FROM (default PRUNED_DIR)
-and writes to FAST_STEP_DIR (default forward_step). `expand-K` materializes
-an entire unpruned B layer into FAST_EXPORT_DIR (default backward_export).
-That can require hundreds of GB for a single layer. `check` counts the
-represented states and checks a deterministic sample against the complete
-one-step qforward relation using the next backward table.
+and writes to FAST_STEP_DIR (default forward_step). A source without a
+marker is accepted unchecked, because the published index has none. An index
+from an earlier `build_mdp.sh` has none either, and `step-1` to `step-4`
+from it write a layer that lacks states. These four print a note. Check such
+a source with `verify` first.
+
+`expand-K` materializes an entire unpruned B layer into FAST_EXPORT_DIR
+(default backward_export). That can require hundreds of GB for a single
+layer. `check` counts the represented states and checks a deterministic
+sample against the complete one-step qforward relation using the next
+backward table. In B5 it also requires the two-line field with every queue.
 
 ```bash
 ZXCL_BACKWARD_STOP=5 ./scripts/build_fast.sh backward
@@ -176,6 +199,8 @@ only B9 down to B5. The compact column includes both row data and its index.
 The raw comparison is calculated from the number of represented states
 (three bytes each) and the field-index layout (24 bytes plus 16 per field).
 Only the B9 raw files were physically generated for this comparison.
+B5 was measured before it held the two-line field with every queue, which
+adds at most one field, one pattern and 7,240 compact bytes.
 
 | Layer | Fields | Shared patterns | Queue classes | Represented states | Compact bytes |
 |---|---:|---:|---:|---:|---:|

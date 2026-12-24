@@ -58,6 +58,10 @@ the usual field indexes and sorted u24 files. See [Fast construction and
 reuse](docs/FAST_BUILD.md) for an existing dataset checkout, benchmarks,
 memory controls, validation and the limits of testing.
 
+Indexes built by earlier versions of the scripts lack states in layers 0 to 4
+that win only by a two-line clear. The published index has them. Rebuild old
+ones in fresh directories.
+
 ## Quick start
 
 From this component directory:

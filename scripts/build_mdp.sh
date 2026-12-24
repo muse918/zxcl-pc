@@ -53,6 +53,40 @@ pruned_complete() {
   for k in $(seq 0 9); do layer_pair_exists "$PRUNED/layer${k}q_pruned" || return 1; done
 }
 
+# Layers of earlier versions lack the states that win only by the two-line
+# clear. The marker is the one of build_fast.sh, so neither script adopts them.
+current_rules() {
+  grep -qs ' two-line$' "$1/.zxcl-build-v1"
+}
+
+mark_rules() {
+  current_rules "$1" || echo "legacy two-line" > "$1/.zxcl-build-v1"
+}
+
+check_backward() {
+  current_rules "$BACKWARD" && return 0
+  local k
+  for k in $(seq 0 5); do
+    if layer_pair_exists "$BACKWARD/layer${k}q"; then
+      echo "backward layer $k in $BACKWARD was built without the two-line terminal. Move layers 0 to 5 aside or set a fresh BACKWARD_DIR" >&2
+      exit 1
+    fi
+  done
+}
+
+# A single old layer is enough to stop. prune marks the directory before it
+# starts, so after an interruption the old layers would count as current.
+check_pruned() {
+  current_rules "$PRUNED" && return 0
+  local file
+  for file in "$PRUNED"/layer?q_pruned.*; do
+    if [[ -e "$file" ]]; then
+      echo "$PRUNED has layers without the marker of this version. They may lack states won by the two-line clear. Use a complete index if build_fast.sh verify accepts it, else set a fresh PRUNED_DIR" >&2
+      exit 1
+    fi
+  done
+}
+
 show_env() {
   cat <<EOF
 ROOT=$ROOT
@@ -93,7 +127,13 @@ backward() {
   ensure_solver
   need_file "$RGRAPH"
   need_file "$QGRAPH.qrevclass.bin"
+  need_file "$GRAPH"
+  check_backward
+  # Reaching this field in layer 5 is a win with every queue.
+  local two
+  two=$("$BIN" two-line-field "$GRAPH") || { echo "cannot find the two-line field. Rebuild $BIN if it is older than this script" >&2; exit 1; }
   mkdir -p "$BACKWARD" "$SCRATCH/backward-seed" "$SCRATCH/backward"
+  mark_rules "$BACKWARD"
 
   if ! layer_pair_exists "$BACKWARD/layer8q" || ! layer_pair_exists "$BACKWARD/layer9q"; then
     "$BIN" build-prefix-q "$RGRAPH" "$SCRATCH/backward-seed"
@@ -105,7 +145,7 @@ backward() {
     done
   fi
 
-  local layer next
+  local layer next inject
   for layer in 7 6 5 4 3 2 1 0; do
     next=$((layer + 1))
     if layer_pair_exists "$BACKWARD/layer${layer}q"; then
@@ -113,23 +153,28 @@ backward() {
       continue
     fi
     mkdir -p "$SCRATCH/backward/layer${layer}"
+    inject=
+    if ((layer == 5)); then inject=$two; fi
     "$BIN" external-step-q-live-frontier-spill \
       "$RGRAPH" "$QGRAPH.qrevclass.bin" \
       "$BACKWARD/layer${next}q" "$BACKWARD/layer${layer}q" \
       "$SCRATCH/backward/layer${layer}" \
-      "$LIVE_LIMIT" "$PER_FIELD_LIMIT" "$MAX_SPILLS"
+      "$LIVE_LIMIT" "$PER_FIELD_LIMIT" "$MAX_SPILLS" ${inject:+"$inject"}
   done
 }
 
 prune() {
   ensure_solver
+  check_pruned
   if pruned_complete; then
     echo "all forward-pruned layers already exist"
     return 0
   fi
+  check_backward
   local k
   for k in $(seq 0 9); do layer_pair_exists "$BACKWARD/layer${k}q" || { echo "missing backward layer $k" >&2; exit 1; }; done
   mkdir -p "$PRUNED" "$SCRATCH/prune"
+  mark_rules "$PRUNED"
   "$BIN" forward-prune-q-frontier-target-shard \
     "$GRAPH" "$BACKWARD" "$PRUNED" "$SCRATCH/prune" \
     "$PRUNE_SHARDS" "$PRUNE_VEC_TO_BITSET_THRESHOLD" "$PRUNE_HOT_CAP_GIB" \
@@ -137,6 +182,7 @@ prune() {
 }
 
 all() {
+  check_pruned
   prepare
   backward
   prune
