@@ -57,7 +57,7 @@ f32 values for the layer-0 boundary index:
 
 ```text
 Size    3,270,960 bytes
-SHA-256 40fece5d8b8f5ea4c57e69624f91ee9fb20a2be7a61093d5dbbd9889d4c5fff1
+SHA-256 6d5892f83ff95ee94a4679e6085bbb97d36b2e549bd7fe61e95a056a4d4755b1
 ```
 
 It can be expanded into all ten value layers with `scripts/solve_mdp.sh from-vstar`.

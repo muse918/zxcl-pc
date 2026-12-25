@@ -143,10 +143,10 @@ CPUs (2.1 GHz Xeon) and 16 GB of RAM:
 | Mean of V | 4338.678011 |
 | Largest difference to the published f64 values | 7.5e-4 |
 
-The published f64 values are 5e-4 to 7.5e-4 lower in every state. The bundled
-`precomputed/vstar_layer0.f32.bin` is 0.10 to 0.16 lower. That fits f32 rounding
-in the older sweeps, where a bias of r per section shifts V by about 4,300 r. It was
-not traced further.
+The published f64 values are 5e-4 to 7.5e-4 lower in every state. This solution, rounded
+to f32, is the bundled `precomputed/vstar_layer0.f32.bin`. The file that was there before
+was 0.10 to 0.16 lower. That fits f32 rounding in the older sweeps, where a bias of r per
+section shifts V by about 4,300 r. It was not traced further.
 
 A second run from the f64 solution on the idle machine ended after one f64 sweep of
 400 s. Its result differs by at most 1.8e-9. The peak was 11.0 GB of RAM with the

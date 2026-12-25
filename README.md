@@ -14,7 +14,7 @@ viewer, or gameplay frontend.
 | `src/` | MDP builder and solver |
 | `scripts/` | Restartable build and solve commands |
 | `config/` | Example settings for 32 GiB and 128 GiB machines |
-| `precomputed/` | The layer-0 `V*` file from my run |
+| `precomputed/` | The layer-0 `V*` file from the direct solver |
 | `docs/` | Build notes and file formats |
 
 ## Just V*
